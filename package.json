@@ -1,0 +1,21 @@
+{
+  "name": "datacenter-mcp",
+  "version": "0.1.0",
+  "description": "Offline, read-only MCP server for the game Data Center: game data, text, code names and saves for mod and tool development",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "datacenter-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}
