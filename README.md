@@ -10,7 +10,7 @@ It works offline from the files on disk. The game does not need to be running.
 |---|---|
 | `game_info` | Install folder, Steam build id, last update, MelonLoader and mods, data files, saves folder |
 | `search_text` | The game's own text in any shipped language: labels, objectives, tutorials, service requests |
-| `shop_items` | Shop catalogue with price and unlock cost |
+| `shop_items` | Shop catalogue with each item's price and the XP it needs |
 | `customers` | Customers with required IOPS per server type and reputation needed |
 | `search_code_names` | Class, method and field names from the IL2CPP metadata |
 | `search_asset_strings` | Readable strings in a Unity asset file, for prefab and object names |
