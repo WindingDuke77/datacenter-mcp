@@ -1,13 +1,15 @@
 // Decodes game data out of the Unity asset files. Layouts were worked out from the shipped files and checked
 // against known in-game values (see test/); fields whose meaning is not confirmed are named "unknown".
 import fs from 'node:fs'
+import vm from 'node:vm'
 import { assetPath, cached, findGame } from './game.js'
 import { declarations, loadTypes } from './assemblies.js'
-import { components, customerBases, hardware, shopGuids, wallUids } from './assets.js'
+import { INFERRED, building, components, customerBases, hardware, shopGuids, wallUids } from './assets.js'
 import { constants, stringLiterals } from './metadata.js'
 
 const align = (p) => p + ((4 - (p % 4)) % 4)
-const PRINTABLE = /^[\x20-\x7e]*$/
+// Text as the game stores it: no control characters other than a line break, and valid UTF-8.
+const isText = (s) => !/[\x00-\x09\x0b-\x1f\x7f\ufffd]/.test(s)
 
 // ---- readable strings -------------------------------------------------------------------------------------------
 
@@ -40,7 +42,7 @@ export const gameDeclarations = () => (fs.existsSync(assetPath('gameAssembly'))
     const values = new Map(codeConstants().map((c) => [`${c.owner}.${c.name}`, c.value]))
     return declarations(loadTypes(buf)).map((d) => (d.kind === 'field' && values.has(d.name)
       ? { ...d, kind: 'constant', declaration: `${d.declaration.replace(/^static /, 'const ')} = ${JSON.stringify(values.get(d.name))}` } : d))
-  }) : null)
+  }, [assetPath('metadata')]) : null)
 
 export function compile(pattern) {
   if (pattern.length > 200) throw new Error('Pattern too long (max 200 characters)')
@@ -48,16 +50,24 @@ export function compile(pattern) {
   try { return new RegExp(pattern, 'im') } catch (e) { throw new Error(e.message) }
 }
 
-// shortcut: a hostile pattern can still backtrack for a long time on a 2000-character line; fine for a local,
-// single-user server, move matching to a worker with a timeout if this is ever exposed to untrusted callers.
+const SEARCH_MS = 2000
+
+// A pattern can backtrack for hours on the wrong text, and matching blocks every other tool while it runs, so the
+// whole pass runs under vm's timeout, which stops a regular expression in the middle of a match.
 export function search(items, pattern, limit, text = (x) => x) {
   const re = compile(pattern)
   const results = []
   let total = 0
-  for (const item of items) {
-    if (!re.test(text(item).slice(0, 2000))) continue
-    total++
-    if (results.length < limit) results.push(item)
+  const run = () => {
+    for (const item of items) {
+      if (!re.test(text(item))) continue
+      total++
+      if (results.length < limit) results.push(item)
+    }
+  }
+  try { vm.runInNewContext('run()', { run }, { timeout: SEARCH_MS }) } catch (e) {
+    if (e.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw e
+    throw new Error(`The pattern took more than ${SEARCH_MS / 1000} seconds to match and was stopped. Simplify it: avoid a repeated group that itself repeats, such as (a+)+ or (\\w+\\s?)+.`)
   }
   return { total, returned: results.length, results }
 }
@@ -84,7 +94,7 @@ export function parseCsv(text) {
 
 // Each language is a Unity TextAsset: aligned name, then a length-prefixed UTF-8 CSV (uid,string[,description]).
 const TABLE_PREFIX = 'localisation_DataCenter_'
-export const localization = () => cached(assetPath('resources'), 'localization-v1', (buf) => {
+export function languageTables(buf) {
   const tables = {}
   const pat = Buffer.from(TABLE_PREFIX)
   for (let i = buf.indexOf(pat); i >= 0; i = buf.indexOf(pat, i + 1)) {
@@ -100,16 +110,18 @@ export const localization = () => cached(assetPath('resources'), 'localization-v
       .filter((r) => /^\d+$/.test(r[0]))
       .map((r) => ({ uid: Number(r[0]), text: r[1] ?? '', comment: r.slice(2).join(',') }))
   }
+  if (!Object.keys(tables).length) throw new Error('No language tables found in resources.assets. The game\'s data layout has probably changed.')
   return tables
-})
+}
+export const localization = () => cached(assetPath('resources'), 'localization-v1', languageTables)
 
 // ---- shop items and customers -----------------------------------------------------------------------------------
 
 function readString(buf, p) {
   const len = buf.readUInt32LE(p)
   if (len > 200 || p + 4 + len > buf.length) return null
-  const value = buf.latin1Slice(p + 4, p + 4 + len)
-  return PRINTABLE.test(value.replace(/\n/g, ' ')) ? { value, next: align(p + 4 + len) } : null
+  const value = buf.utf8Slice(p + 4, p + 4 + len)
+  return isText(value) ? { value, next: align(p + 4 + len) } : null
 }
 
 // Finds serialized objects by the prefix of their name and hands the position after the name to `read`.
@@ -119,8 +131,8 @@ function namedRecords(buf, prefix, read) {
   for (let i = buf.indexOf(pat); i >= 0; i = buf.indexOf(pat, i + 1)) {
     const len = i >= 4 ? buf.readUInt32LE(i - 4) : 0
     if (len < pat.length || len > 80 || i + len + 64 > buf.length) continue
-    const key = buf.latin1Slice(i, i + len)
-    if (!PRINTABLE.test(key) || out.has(key)) continue
+    const key = buf.utf8Slice(i, i + len)
+    if (!isText(key) || out.has(key)) continue
     let record = null
     try { record = read(align(i + len)) } catch { /* ran off the end of the file: not a real record */ }
     if (record) out.set(key, { key, ...record })
@@ -132,8 +144,20 @@ function namedRecords(buf, prefix, read) {
 const ITEM_TYPES = [null, 'Server1U', 'Server2U', 'Server3U', 'Switch', 'Rack', 'CableSpinner', 'PatchPanel', 'SFPModule', 'SFPBox',
   'ModItem', 'Router', 'Firewall', 'TrashCan', 'StorageDisk', 'StorageBox', 'HBACard', 'StorageSwitch']
 
+// namedRecords skips what it cannot read, so its result is held against the number of objects of that script class
+// in the file's own object table: a record that went missing fails here, not as a shorter list.
+export function complete(list, count, script) {
+  if (!list.length || list.length !== count) {
+    throw new Error(`Read ${list.length} of the ${count} ${script} objects in sharedassets1.assets. The game's data layout has probably changed.`)
+  }
+  return list
+}
+const checked = (script, read) => cached(assetPath('sharedassets1'), `${script}-v3`, (buf) =>
+  complete(read(buf), components(buf, managers()).filter((c) => c.script === script).length, script), [assetPath('globalgamemanagers')])
+
 // ShopItemSO fields in stored order: itemName, sprite, xpToUnlock, price, itemType, itemID, eol, isCustomColor.
-export const shopItems = () => cached(assetPath('sharedassets1'), 'shop-v2', (buf) =>
+export const shopItems = () => checked('ShopItemSO', readShopItems)
+export const readShopItems = (buf) =>
   namedRecords(buf, 'ShopItemSO_', (p) => {
     const name = readString(buf, p)
     if (!name) return null
@@ -145,12 +169,13 @@ export const shopItems = () => cached(assetPath('sharedassets1'), 'shop-v2', (bu
       displayName: name.value || null, price, unlockXp, typeId, type: ITEM_TYPES[typeId] ?? null, itemId,
       eolHours: eol > 0 && eol < 1000 ? eol : null, customColor: buf.readInt32LE(p + 20) === 1,
     }
-  }).sort((a, b) => a.typeId - b.typeId || a.itemId - b.itemId))
+  }).sort((a, b) => a.typeId - b.typeId || a.itemId - b.itemId)
 
 export const SERVER_TYPES = ['system', 'risc', 'mainframe', 'gpu']
 
 // CustomerItem fields in stored order: customerID, customerName, logo, appTypes, difficulty, reputation, sla, downtimeFinePerHour.
-export const customers = () => cached(assetPath('sharedassets1'), 'customers-v2', (buf) =>
+export const customers = () => checked('CustomerItem', readCustomers)
+export const readCustomers = (buf) =>
   namedRecords(buf, 'CustomerItem_', (p) => {
     const id = buf.readInt32LE(p)
     const name = readString(buf, p + 4)
@@ -170,24 +195,37 @@ export const customers = () => cached(assetPath('sharedassets1'), 'customers-v2'
       sla: Number(buf.readFloatLE(p + 8).toFixed(3)),
       downtimeFinePerHour: buf.readInt32LE(p + 12),
     }
-  }).map(({ key, ...c }) => ({ ...c, assetName: key })).sort((a, b) => a.id - b.id))
+  }).map(({ key, ...c }) => ({ ...c, assetName: key })).sort((a, b) => a.id - b.id)
 
 // ---- devices, scene objects, constants ------------------------------------------------------------------------------
 
 const managers = () => fs.readFileSync(assetPath('globalgamemanagers'))
 
-export const hardwareTable = () => cached(assetPath('sharedassets1'), 'hardware-v1', (buf) => hardware(buf, managers()))
-
-// What only the game scene holds: customer bases, the GUID of each shop card and the UID of each wall.
-export const sceneData = () => cached(assetPath('level1'), 'scene-v3', (buf) => {
-  const m = managers()
-  return { customerBases: customerBases(buf, m), shopGuids: shopGuids(buf, fs.readFileSync(assetPath('sharedassets1')), m), wallUids: wallUids(buf, m) }
+// `inferred` is this server's own wording, so it is added after the cache, which holds only what the file says.
+export const hardwareTable = () => ({
+  inferred: INFERRED,
+  ...cached(assetPath('sharedassets1'), 'hardware-v2', (buf) => { const { inferred, ...table } = hardware(buf, managers()); return table }, [assetPath('globalgamemanagers')]),
 })
 
+// What only the game scene holds: customer bases, the GUID of each shop card, the UID of each wall and the building.
+export const sceneData = () => cached(assetPath('level1'), 'scene-v4', (buf) => {
+  const m = managers()
+  return { customerBases: customerBases(buf, m), shopGuids: shopGuids(buf, fs.readFileSync(assetPath('sharedassets1')), m), wallUids: wallUids(buf, m), building: building(buf, m) }
+}, [assetPath('sharedassets1'), assetPath('globalgamemanagers')])
+
 export const assetObjects = (key) => cached(assetPath(key), 'objects-v1', (buf) =>
-  components(buf, managers()).map((c) => ({ script: c.script, gameObject: c.gameObject, pathId: c.pathId, bytes: c.bytes.length })))
+  components(buf, managers()).map((c) => ({ script: c.script, gameObject: c.gameObject, pathId: c.pathId, bytes: c.bytes.length })), [assetPath('globalgamemanagers')])
 
 export const codeConstants = () => cached(assetPath('metadata'), 'constants-v1', (buf) => constants(buf))
+// Which customers get a subnet or an internet request, by the order they are signed. The game keeps these as static
+// arrays, which the metadata stores as bare bytes with no name, so they are written out here and checked against
+// the file: after a game update that changes them the export says null instead of passing on old numbers.
+const SIGN_UPS = { subnetSignUps: [3, 7, 9, 11, 13, 15, 17], internetSignUps: [5, 10, 12, 16] }
+const signUps = () => cached(assetPath('metadata'), `signups-v1 ${JSON.stringify(SIGN_UPS)}`, (buf) => Object.fromEntries(Object.entries(SIGN_UPS).map(([key, list]) => {
+  const bytes = Buffer.alloc(list.length * 4)
+  list.forEach((n, i) => bytes.writeInt32LE(n, i * 4))
+  return [key, buf.includes(bytes) ? list : null]
+})))
 export const codeStrings = () => cached(assetPath('metadata'), 'literals-v1', (buf) => stringLiterals(buf))
 
 // Shop items with the GUID that saves use as the key of an item's unlock state.
@@ -230,6 +268,11 @@ export function dcToolsExport() {
       'eolHours is the end of life the shop shows. Device prefabs carry a separate eolTime that differs for some items; which the game applies is not confirmed.',
       'storage.parityDisks comes from the game\'s storage tutorial text, not from a stored value.',
       'Usable IPs per app are not in the game files and are not exported.',
+      'customers[].basePorts and baseFittedModules are those of the customer base with the same number as the customer id, which assumes base N hosts customer N. The game assigns customers to bases at run time and a save often shows another pairing; in nine of ten saves checked the base a customer sat on still had the same number of ports as given here, in one it did not for 5 of 34 customers.',
+      'building.floors are in wall index order: wallUids lists the ground floor walls first, then the second floor walls, then the one DMZ wall. floorPatchPanels.linksEach is half the ports of a built-in panel, which has one row of ports on each floor.',
+      'building.dmz.price is not stored in the game files: 50,000 was read from the running game (MainGameManager.wallPriceInternet) and matches in-game text 299. building.wallPriceGrowth is inferred from the wall prices in saves (wallPrice x 1.02 for each wall bought), not read. building.designerRoom.xpToUnlock is the code constant ComputerShop.designerRoomXpToUnlock.',
+      'Confirmed in the running game: unlocking the Designer Room spends the XP, items ordered inside the Designer Room cost nothing, and the Internet device has IP 0.0.0.0 and no speed limit.',
+      'serviceRequests: a customer\'s requests depend on the order it was signed, not on which customer it is. subnetSignUps and internetSignUps list the sign-up numbers (first customer signed = 1) that get that request; from networkFirstCustomer on every customer gets both. Storage requests start at storageFirstCustomer, only for System X and RISC apps, each for the larger of storageMinTB and storageTBPerAppValue x (app IOPS / 10,000) TB; a save shows that not every such app gets one, and the condition is not known. Checked against a save with all 34 customers.',
     ],
     iopsPerGbit: Math.round((anyServer.iops / anyServer.maxProcessingSpeed) / (anyModule.speedGbps / anyModule.speed)),
     serverPortGbit: anyServer.ports[0].speedGbps,
@@ -268,8 +311,16 @@ export function dcToolsExport() {
       reward: constant['ServiceRequests.SRMoneyReward'], incomePenaltyPerOpen: constant['ServiceRequests.IncomePenaltyPerOpenSR'],
       networkFirstCustomer: constant['ServiceRequests.AllNetworkSRsFirstCustomer'], storageFirstCustomer: constant['ServiceRequests.StorageSRFirstCustomer'],
       storageMinTB: constant['ServiceRequests.StorageSRMinTB'], storageTBPerAppValue: constant['ServiceRequests.StorageSRTBPerAppValue'],
+      subnetIopsShare: constant['CreateSubnetAndMoveServersSR.RequiredAppIOPSShare'], ...signUps(),
     },
     shopUnlocks: scene.shopGuids.map(({ guid, key }) => ({ guid, key: bare(key), name: shop.get(key)?.displayName ?? bare(key) })),
     wallUids: scene.wallUids,
+    building: {
+      floors: scene.building.floors,
+      dmz: { price: 50000, ...scene.building.dmz },
+      wallPrice: scene.building.wallPrice, wallPriceGrowth: 1.02,
+      floorPatchPanels: scene.building.floorPatchPanels,
+      designerRoom: { xpToUnlock: constant['ComputerShop.designerRoomXpToUnlock'], ...scene.building.designerRoom },
+    },
   }
 }

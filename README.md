@@ -21,7 +21,7 @@ It works offline from the files on disk. The game does not need to be running.
 | `save_summary` | One save's name, version, coins, XP, reputation, how many servers, switches, cables and other objects it holds, and the fields the game serialized |
 | `save_objects` | The objects of one class stored in a save, with their values: servers, switches, cables, customer bases, storage devices and so on |
 | `melon_log` | The end of `MelonLoader/Latest.log`, or only the lines that match a pattern |
-| `export_dc_tools_data` | Everything DC-Tools takes from the game in one object: customers, shop, devices, storage rules, shop item GUIDs, wall ids |
+| `export_dc_tools_data` | Everything DC-Tools takes from the game in one object: customers, shop, devices, storage rules, service request rules, the building (floors, DMZ, Designer Room), shop item GUIDs, wall ids |
 
 ## Install
 
@@ -64,7 +64,7 @@ The server looks up Steam's library folders and finds app 4170200 by itself. Set
 
 ## Read-only
 
-The server never writes to the game folder or the saves folder. Tools take an asset name from a fixed list or a bare save file name, never a path. Indexes of the larger files are cached in the system temp folder under `datacenter-mcp-cache` and rebuilt when the game updates.
+The server never writes to the game folder or the saves folder. Tools take an asset name from a fixed list or a bare save file name, never a path. Indexes of the larger files are cached in `datacenter-mcp-cache`, under `%LOCALAPPDATA%` on Windows and `~/.cache` elsewhere, and rebuilt when the game or this server updates.
 
 ## Limits
 

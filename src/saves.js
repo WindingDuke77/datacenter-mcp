@@ -4,6 +4,7 @@ import path from 'node:path'
 import { savesDir, savePath } from './game.js'
 import { parse } from './nrbf.js'
 
+const MAX_ANSWER = 150_000
 const BINARY_TYPES = ['Primitive', 'String', 'Object', 'SystemClass', 'Class', 'ObjectArray', 'StringArray', 'PrimitiveArray']
 const PRIMITIVES = {
   1: 'Boolean', 2: 'Byte', 3: 'Char', 5: 'Decimal', 6: 'Double', 7: 'Int16', 8: 'Int32', 9: 'Int64', 10: 'SByte', 11: 'Single',
@@ -40,11 +41,20 @@ export function saveObjects(file, className, limit, offset) {
   const save = parse(fs.readFileSync(savePath(file)))
   const found = gameClasses(save).find(([name]) => name === className)?.[1]
   if (!found) throw new Error(`No ${className} objects in this save. Classes it holds: ${gameClasses(save).map(([name]) => name).sort().join(', ')}`)
-  // The root object reaches the whole save; show fewer nested levels rather than return megabytes.
-  let depth = 4, objects
-  do objects = found.slice(offset, offset + limit).map((object) => save.plain(object, depth))
-  while (JSON.stringify(objects).length > 150_000 && --depth > 0)
-  return { file, class: className, total: found.length, offset, returned: objects.length, depth, objects }
+  // The root object reaches the whole save; show fewer nested levels rather than return megabytes, and when one
+  // level is still too much, fewer objects. plain() throws a RangeError when a walk gets out of hand.
+  const wanted = found.slice(offset, offset + limit)
+  const build = (depth) => {
+    const budget = { left: 2_000_000 }
+    try { return wanted.map((object) => save.plain(object, depth, budget)) } catch (e) { if (e instanceof RangeError && depth > 1) return null; throw e }
+  }
+  const fits = (list) => { try { return list !== null && JSON.stringify(list).length <= MAX_ANSWER } catch { return false } }
+  let depth = 4, objects = build(depth)
+  while (!fits(objects) && depth > 1) objects = build(--depth)
+  while (!fits(objects) && objects.length > 1) objects = objects.slice(0, Math.ceil(objects.length / 2))
+  const answer = { file, class: className, total: found.length, offset, returned: objects.length, depth, objects }
+  if (objects.length < wanted.length) answer.note = `Cut to ${objects.length} objects to stay under about ${MAX_ANSWER} characters. Ask for the rest with offset ${offset + objects.length}.`
+  return answer
 }
 
 export function saveSummary(file, classNames = ['SaveData', 'PlayerData']) {

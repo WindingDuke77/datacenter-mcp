@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { components, customerBases, hardware, shopGuids, wallUids } from '../src/assets.js'
+import { building, components, customerBases, hardware, shopGuids, wallUids } from '../src/assets.js'
 import { findGame, assetPath, savesDir } from '../src/game.js'
 import { localization, shopItems } from '../src/data.js'
 import { parse } from '../src/nrbf.js'
@@ -29,7 +29,7 @@ const shop = () => new Map(shopItems().map((item) => [item.key, item]))
 const CLEAN = /^Not a readable Unity asset file: |The game's data layout has probably changed\.$/
 const every = [
   (buf, m) => components(buf, m), (buf, m) => hardware(buf, m), (buf, m) => customerBases(buf, m),
-  (buf, m) => shopGuids(buf, buf, m), (buf, m) => wallUids(buf, m),
+  (buf, m) => shopGuids(buf, buf, m), (buf, m) => wallUids(buf, m), (buf, m) => building(buf, m),
 ]
 
 test('input that is not an asset file is refused at once', () => {
@@ -77,6 +77,7 @@ test('a truncated or damaged real file throws a clear error and never reads out 
   assert.throws(() => components(level0, level0), /not in the managers file/)
   assert.throws(() => hardware(level0, managers()), /expected sharedassets1\.assets/)
   assert.throws(() => wallUids(level0, managers()), /expected level1/)
+  assert.throws(() => building(level0, managers()), /expected level1/)
   // Damage in the object table and in the data: each run either still parses or fails with one of our own errors.
   const started = performance.now()
   for (let round = 0; round < 60; round++) {
