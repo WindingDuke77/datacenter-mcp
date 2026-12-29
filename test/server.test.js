@@ -265,6 +265,21 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
   assert.ok(out.shopUnlocks.every((u) => /^[0-9a-f-]{36}$/.test(u.guid) && u.name))
 })
 
+test('DC-Tools export describes the building', needsGame, () => {
+  const out = dcToolsExport()
+  assert.deepEqual(out.building, {
+    floors: [{ name: 'Ground floor', walls: 306, rackMounts: 512 }, { name: 'Second floor', walls: 324, rackMounts: 512 }],
+    dmz: { price: 50000, rackMounts: 24, internetPorts: 192 },
+    wallPrice: 1000, wallPriceGrowth: 1.02,
+    floorPatchPanels: { count: 12, linksEach: 10 },
+    designerRoom: { xpToUnlock: 50000, rackMounts: 1 },
+  })
+  // Floors are in wall index order: ground floor, second floor, then the one DMZ wall.
+  assert.equal(306 + 324 + 1, out.wallUids.length)
+  assert.equal(out.building.floors[0].walls + out.building.floors[1].walls + 1, out.wallUids.length)
+  for (const words of ['building.dmz.price is not stored', 'wallPriceGrowth is inferred', 'Confirmed in the running game']) assert.ok(out.notes.some((note) => note.includes(words)), words)
+})
+
 test('a save summarises with sane values and is left untouched', needsSave, () => {
   const { file } = saves[0]
   const full = savePath(file)

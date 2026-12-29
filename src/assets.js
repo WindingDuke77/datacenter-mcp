@@ -728,3 +728,77 @@ export function wallUids(level1, managers) {
   if (uids.length !== uidOf.size) moved('Walls', 'the walls under it', `all ${uidOf.size} Wall components`, uids.length)
   return uids
 }
+
+// The building: buyable walls and rack mounts by area, the ports of the Internet device, the patch panels built into
+// the walls between the two floors, and the price of the first wall.
+//   floors            ground floor and second floor, in the order wallUids lists their walls; the one DMZ wall is last
+//   dmz               rack mounts behind the DMZ wall and the ports under the Internet components
+//   wallPrice         MainGameManager.wallPrice, the price before any wall is bought
+//   floorPatchPanels  the static patch panels; linksEach is half a panel's ports, one row of them being on each floor
+//   designerRoom      rack mounts in the Designer Room
+// An object belongs to the area named by an object above it: "SecondFloor", "DMZ" or "EditRoom"; the DMZ wall is the
+// one named "InternetWall", and it must be the only entry of MainGameManager.internetWalls.
+export function building(level1, managers) {
+  const file = load(level1, managers)
+  const of = (script) => sceneOf(file, managers, script)
+  // GameObject `go` and the objects above it, nearest first, as path ids.
+  const chain = (go) => {
+    const ids = [go]
+    for (let at = transformOf(file, gameObject(file, go).transform); at.father; ids.push(at.go)) {
+      if (ids.length > MAX_DEPTH) fail(`GameObject ${go} is nested deeper than ${MAX_DEPTH}`)
+      at = transformOf(file, at.father)
+    }
+    return ids
+  }
+  const area = (go) => {
+    const names = chain(go).map((id) => gameObject(file, id).name)
+    return names.includes('EditRoom') ? 'designer' : names.includes('DMZ') || names[0] === 'InternetWall' ? 'dmz' : names.includes('SecondFloor') ? 'second' : 'ground'
+  }
+  const tally = (list) => list.reduce((n, c) => { n[area(c.go)]++; return n }, { ground: 0, second: 0, dmz: 0, designer: 0 })
+
+  const wallList = of('Wall')
+  const walls = tally(wallList), mounts = tally(of('RackMount'))
+  const areaOf = new Map(wallList.map((c) => [interact(fields(c)), area(c.go)]))
+  const order = wallUids(level1, managers).map((uid) => areaOf.get(uid))
+  if (!/^(ground,)+(second,)+dmz$/.test(order.join())) moved('Walls', 'their order', 'the ground floor, the second floor, then one DMZ wall', `${walls.ground}, ${walls.second} and ${walls.dmz} walls in another order`)
+
+  // MainGameManager is mostly object references and is not read field by field: internetWalls is found by what it
+  // holds, one reference to the DMZ wall, and wallToBuy and wallPrice follow it.
+  const [manager] = of('MainGameManager')
+  const key = Buffer.alloc(16)
+  key.writeUInt32LE(1, 0)
+  key.writeBigInt64LE(BigInt(wallList.find((c) => area(c.go) === 'dmz').pathId), 8)
+  const at = manager.bytes.indexOf(key, manager.fieldsAt)
+  if (at < 0 || at % 4 || manager.bytes.indexOf(key, at + 1) >= 0) moved(label(manager), 'internetWalls', 'one reference to the DMZ wall', 'no such array, or more than one')
+  const r = reader(manager.bytes, at + 16, manager.bytes.length, layout(label(manager)))
+  r.zeros(12, 'wallToBuy')
+  const wallPrice = tidy(ranged(manager, 'wallPrice', r.f32('wallPrice'), 1, 10_000_000))
+
+  const panels = new Map()
+  for (const c of of('PatchPanel')) {
+    const p = fields(c)
+    usable(c, p, [HAND.PatchPanel])
+    p.string('patchPanelId')
+    p.i32('patchPanelType')
+    if (p.bool('isStaticPanel')) panels.set(c.go, 0)
+    p.end()
+  }
+  const internet = new Set(of('Internet').map((c) => c.go))
+  let internetPorts = 0
+  for (const c of of('CableLink')) {
+    for (const go of chain(c.go)) {
+      if (internet.has(go)) internetPorts++
+      else if (panels.has(go)) panels.set(go, panels.get(go) + 1)
+    }
+  }
+  const ports = [...new Set(panels.values())]
+  if (ports.length !== 1 || ports[0] < 2 || ports[0] % 2) moved('The static patch panels', 'their ports', 'the same even number on each', ports.join(', ') || 'no static panel')
+
+  return {
+    floors: [{ name: 'Ground floor', walls: walls.ground, rackMounts: mounts.ground }, { name: 'Second floor', walls: walls.second, rackMounts: mounts.second }],
+    dmz: { rackMounts: mounts.dmz, internetPorts },
+    wallPrice,
+    floorPatchPanels: { count: panels.size, linksEach: ports[0] / 2 },
+    designerRoom: { rackMounts: mounts.designer },
+  }
+}

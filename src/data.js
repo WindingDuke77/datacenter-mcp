@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import { assetPath, cached, findGame } from './game.js'
 import { declarations, loadTypes } from './assemblies.js'
-import { INFERRED, components, customerBases, hardware, shopGuids, wallUids } from './assets.js'
+import { INFERRED, building, components, customerBases, hardware, shopGuids, wallUids } from './assets.js'
 import { constants, stringLiterals } from './metadata.js'
 
 const align = (p) => p + ((4 - (p % 4)) % 4)
@@ -207,10 +207,10 @@ export const hardwareTable = () => ({
   ...cached(assetPath('sharedassets1'), 'hardware-v2', (buf) => { const { inferred, ...table } = hardware(buf, managers()); return table }, [assetPath('globalgamemanagers')]),
 })
 
-// What only the game scene holds: customer bases, the GUID of each shop card and the UID of each wall.
-export const sceneData = () => cached(assetPath('level1'), 'scene-v3', (buf) => {
+// What only the game scene holds: customer bases, the GUID of each shop card, the UID of each wall and the building.
+export const sceneData = () => cached(assetPath('level1'), 'scene-v4', (buf) => {
   const m = managers()
-  return { customerBases: customerBases(buf, m), shopGuids: shopGuids(buf, fs.readFileSync(assetPath('sharedassets1')), m), wallUids: wallUids(buf, m) }
+  return { customerBases: customerBases(buf, m), shopGuids: shopGuids(buf, fs.readFileSync(assetPath('sharedassets1')), m), wallUids: wallUids(buf, m), building: building(buf, m) }
 }, [assetPath('sharedassets1'), assetPath('globalgamemanagers')])
 
 export const assetObjects = (key) => cached(assetPath(key), 'objects-v1', (buf) =>
@@ -269,6 +269,9 @@ export function dcToolsExport() {
       'storage.parityDisks comes from the game\'s storage tutorial text, not from a stored value.',
       'Usable IPs per app are not in the game files and are not exported.',
       'customers[].basePorts and baseFittedModules are those of the customer base with the same number as the customer id, which assumes base N hosts customer N. The game assigns customers to bases at run time and a save often shows another pairing; in nine of ten saves checked the base a customer sat on still had the same number of ports as given here, in one it did not for 5 of 34 customers.',
+      'building.floors are in wall index order: wallUids lists the ground floor walls first, then the second floor walls, then the one DMZ wall. floorPatchPanels.linksEach is half the ports of a built-in panel, which has one row of ports on each floor.',
+      'building.dmz.price is not stored in the game files: 50,000 was read from the running game (MainGameManager.wallPriceInternet) and matches in-game text 299. building.wallPriceGrowth is inferred from the wall prices in saves (wallPrice x 1.02 for each wall bought), not read. building.designerRoom.xpToUnlock is the code constant ComputerShop.designerRoomXpToUnlock.',
+      'Confirmed in the running game: unlocking the Designer Room spends the XP, items ordered inside the Designer Room cost nothing, and the Internet device has IP 0.0.0.0 and no speed limit.',
       'serviceRequests: a customer\'s requests depend on the order it was signed, not on which customer it is. subnetSignUps and internetSignUps list the sign-up numbers (first customer signed = 1) that get that request; from networkFirstCustomer on every customer gets both. Storage requests start at storageFirstCustomer, only for System X and RISC apps, each for the larger of storageMinTB and storageTBPerAppValue x (app IOPS / 10,000) TB; a save shows that not every such app gets one, and the condition is not known. Checked against a save with all 34 customers.',
     ],
     iopsPerGbit: Math.round((anyServer.iops / anyServer.maxProcessingSpeed) / (anyModule.speedGbps / anyModule.speed)),
@@ -312,5 +315,12 @@ export function dcToolsExport() {
     },
     shopUnlocks: scene.shopGuids.map(({ guid, key }) => ({ guid, key: bare(key), name: shop.get(key)?.displayName ?? bare(key) })),
     wallUids: scene.wallUids,
+    building: {
+      floors: scene.building.floors,
+      dmz: { price: 50000, ...scene.building.dmz },
+      wallPrice: scene.building.wallPrice, wallPriceGrowth: 1.02,
+      floorPatchPanels: scene.building.floorPatchPanels,
+      designerRoom: { xpToUnlock: constant['ComputerShop.designerRoomXpToUnlock'], ...scene.building.designerRoom },
+    },
   }
 }
