@@ -272,12 +272,12 @@ test('DC-Tools export describes the building', needsGame, () => {
     dmz: { price: 50000, rackMounts: 24, internetPorts: 192 },
     wallPrice: 1000, wallPriceGrowth: 1.02,
     floorPatchPanels: { count: 12, linksEach: 10 },
-    designerRoom: { xpToUnlock: 50000, rackMounts: 1 },
+    designerRoom: { xpToUnlock: 50000, rackMounts: 1, configurationPriceFactor: 1.2 },
   })
   // Floors are in wall index order: ground floor, second floor, then the one DMZ wall.
   assert.equal(306 + 324 + 1, out.wallUids.length)
   assert.equal(out.building.floors[0].walls + out.building.floors[1].walls + 1, out.wallUids.length)
-  for (const words of ['building.dmz.price is not stored', 'wallPriceGrowth is inferred', 'Confirmed in the running game']) assert.ok(out.notes.some((note) => note.includes(words)), words)
+  for (const words of ['building.dmz.price is not stored', 'wallPriceGrowth is not stored either', 'Confirmed in the running game']) assert.ok(out.notes.some((note) => note.includes(words)), words)
 })
 
 test('a save summarises with sane values and is left untouched', needsSave, () => {
@@ -313,9 +313,11 @@ test('server answers over stdio', needsGame, async () => {
   }))
   try {
     const { tools } = await client.listTools()
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['asset_objects', 'customers', 'export_dc_tools_data', 'game_info', 'hardware', 'list_saves', 'live_find_objects', 'live_inspect_object', 'live_status', 'melon_log',
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['asset_objects', 'customers', 'export_dc_tools_data', 'game_info', 'hardware', 'list_saves', 'live_call', 'live_find_objects', 'live_inspect_object', 'live_load_save', 'live_player', 'live_screenshot', 'live_set_field', 'live_status', 'melon_log',
       'save_objects', 'save_summary', 'search_asset_strings', 'search_code_names', 'search_code_strings', 'search_text', 'shop_items'])
-    assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true && t.description.length > 20))
+    // Only the tools that act in the running game are marked as changing something.
+    const acting = ['live_call', 'live_load_save', 'live_player', 'live_set_field']
+    assert.ok(tools.every((t) => t.annotations?.readOnlyHint === !acting.includes(t.name) && t.description.length > 20))
     const call = async (name, args = {}) => {
       const res = await client.callTool({ name, arguments: args })
       return { isError: res.isError === true, body: res.isError ? res.content[0].text : JSON.parse(res.content[0].text) }
@@ -372,15 +374,29 @@ test('live tools reach a bridge through its info file and token', async () => {
   const token = 'AB12'.repeat(12)
   const seen = []
   const fake = http.createServer((req, res) => {
-    seen.push({ url: req.url, auth: req.headers.authorization, host: req.headers.host, origin: req.headers.origin })
-    const ok = req.headers.authorization === `Bearer ${token}`
-    res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' })
-    res.end(JSON.stringify(ok ? { total: 1, echo: req.url } : { error: 'Missing or wrong token' }))
+    let body = ''
+    req.on('data', (d) => { body += d }).on('end', () => {
+      seen.push({ url: req.url, auth: req.headers.authorization, host: req.headers.host, origin: req.headers.origin, ...(req.method === 'POST' ? { type: req.headers['content-type'], body } : {}) })
+      const ok = req.headers.authorization === `Bearer ${token}`
+      res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(ok ? script(req, body) : { error: 'Missing or wrong token' }))
+    })
   })
+  // What the stand-in answers: an echo, or enough of a main menu for loading a save by name.
+  const slot = '/Canvas/GameSaves/Save (2)/Text (TMP)'
+  const script = (req, body) => {
+    const url = new URL(req.url, 'http://x')
+    if (url.pathname === '/status') return { scene: 'MainMenu' }
+    if (url.pathname === '/find' && url.searchParams.get('component') === 'MainMenu') return { objects: [{ path: '/Canvas' }] }
+    if (url.pathname === '/find' && url.searchParams.get('component') === 'TextMeshProUGUI') return { objects: [{ path: '/Canvas/Other/Text' }, { path: '/Canvas/GameSaves/Save/Text (TMP)' }, { path: slot }] }
+    if (url.pathname === '/object') return { components: [{ type: 'TMPro.TextMeshProUGUI', fields: { m_text: { value: url.searchParams.get('path') === slot ? 'Shown name' : 'Another save' } } }] }
+    if (url.pathname === '/call' && JSON.parse(body).method === 'GetRawSaveEntry') return { result: JSON.parse(body).args[0] === 'Shown name' ? 'base_1-2;Base 1.2' : 'AutoSave_1;name' }
+    return { total: 1, echo: req.url }
+  }
   await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve))
   const port = fake.address().port
-  const run = (code) => new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, DATACENTER_DIR: dir }, cwd: path.dirname(fileURLToPath(import.meta.url)) })
+  const run = (code, ...argv) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, ...argv], { env: { ...process.env, DATACENTER_DIR: dir }, cwd: path.dirname(fileURLToPath(import.meta.url)) })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     child.on('close', () => resolve(out.trim()))
@@ -391,6 +407,17 @@ test('live tools reach a bridge through its info file and token', async () => {
     fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port, token, pid: 1, version: 'test' }))
     assert.deepEqual(JSON.parse(await run(call)), { total: 1, echo: '/find?name=Rack+1&limit=5' })
     assert.deepEqual(seen.at(-1), { url: '/find?name=Rack+1&limit=5', auth: `Bearer ${token}`, host: `127.0.0.1:${port}`, origin: undefined })
+    // Acting on the game is a POST with a JSON body.
+    const act = `import { live } from '../src/live.js'; console.log(JSON.stringify(await live('/call', {}, { type: 'SaveSystem', method: 'NewestSave', args: [] })))`
+    assert.deepEqual(JSON.parse(await run(act)), { total: 1, echo: '/call' })
+    assert.deepEqual([seen.at(-1).type, JSON.parse(seen.at(-1).body)], ['application/json', { type: 'SaveSystem', method: 'NewestSave', args: [] }])
+    // Loading a save from the main menu: open the list, find the entry the game shows for that file, press it.
+    const load = `import { loadSave } from '../src/live.js'; try { console.log(JSON.stringify(await loadSave(process.argv[1]))) } catch (e) { console.log('ERR ' + e.message) }`
+    seen.length = 0
+    assert.deepEqual(JSON.parse(await run(load, 'base_1-2')), { loading: 'base_1-2', from: 'MainMenu' })
+    const calls = seen.filter((r) => r.url === '/call').map((r) => JSON.parse(r.body))
+    assert.deepEqual(calls.map((c) => c.method), ['LoadGame', 'GetRawSaveEntry', 'GetRawSaveEntry', 'Load'])
+    assert.deepEqual(calls[3], { path: '/Canvas', component: 'MainMenu', method: 'Load', args: [{ path: slot, component: 'TextMeshProUGUI' }] })
     fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port, token: 'CD34'.repeat(12), pid: 1 }))
     assert.equal(await run(call), 'ERR Missing or wrong token')
     fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port: 'http://example.com', token }))

@@ -79,13 +79,25 @@ The server never writes to the game folder or the saves folder. Tools take an as
 
 ## Live bridge (experimental)
 
-`bridge/` is a MelonLoader mod that lets this server ask the running game questions. Three more tools use it:
+`bridge/` is a MelonLoader mod that connects this server to the running game. It can read the game, and, if you switch that on, play it: with no mouse, no keyboard and no window focus, so the game can sit behind your other windows.
+
+Tools that read:
 
 | Tool | What it returns |
 |---|---|
-| `live_status` | Whether the game answers, with its version and current scene |
-| `live_find_objects` | GameObjects in the loaded scenes, found by name or by attached script |
+| `live_status` | Whether the game answers, with its version, current scene and whether control is on |
+| `live_find_objects` | GameObjects in the loaded scenes, found by name, by attached script or by distance from a point |
 | `live_inspect_object` | One object in detail: where it sits, plus every component's fields with their current values |
+| `live_screenshot` | A picture of what the game is showing, menus included |
+
+Tools that act (off until you allow it, see below):
+
+| Tool | What it does |
+|---|---|
+| `live_call` | Runs one of the game's own methods, the way its buttons and key presses do |
+| `live_set_field` | Sets one field of a component or of a game class |
+| `live_player` | Teleports the player, turns the view, or walks through the game's own movement |
+| `live_load_save` | Loads a save by file name through the game's menus |
 
 Build it against your game folder, then copy the DLL into the game's `Mods` folder and start the game:
 
@@ -96,15 +108,39 @@ cp bridge/bin/Release/DataCenterMcpBridge.dll "/path/to/Data Center/Mods/"
 
 Data Center 1.2 runs on Unity 6000.6, which needs MelonLoader 0.7.4 or newer.
 
-What the mod allows:
+### Letting it play
+
+Control is off by default. To switch it on, close the game, add this to `UserData/MelonPreferences.cfg` in the game folder, and start the game again:
+
+```ini
+[DataCenterMcpBridge]
+AllowControl = true
+```
+
+With control on, the mod also tells the game to keep running when its window loses focus.
+
+How an agent plays: it finds an object with `live_find_objects`, then calls the method the game itself would call. Everything the player can click derives from the game's `Interact` class, so `InteractOnClick` on a wall opens its buy prompt, on a boxed rack picks it up, and on a rack position mounts the item in hand. Menus are plain methods as well, for example `MainMenu.NewGame`, `ComputerShop.ButtonCheckOut` and `SaveSystem.SaveGame`. `search_code_names` lists them all.
+
+Your saves: the game replaces its autosave every few minutes, also while an agent plays. Have the agent call `MainGameManager.SetAutoSaveEnabled` with `false` first, or let it play in a save made for the purpose. Nothing is written unless the game itself saves.
+
+### What the mod allows
 
 - It listens on 127.0.0.1 only, on a random port.
 - Every request needs a token that the mod writes to `UserData/datacenter-mcp-bridge.json` when the game starts.
-- Requests from web pages are refused, and so is anything other than GET.
-- It reads game objects. It has no way to change them.
+- Requests from web pages are refused.
+- Reading is a GET. Acting is a POST with a JSON body, refused unless `AllowControl` is set.
+- Calls by class name reach the game's own classes only, not the system libraries.
 
-Tested so far: the mod's network and token rules (`dotnet run --project bridge-test`), this server's side of the conversation (`npm test`), and all three tools against the game's main menu (game 1.2.1, MelonLoader 0.7.5). It has not been tried in a large loaded save, where a search has far more objects to walk.
+### Tested
 
-Two objects can share one hierarchy path. `live_inspect_object` then returns the first.
+- The mod's network and token rules: `dotnet run --project bridge-test`.
+- This server's side of the conversation: `npm test`.
+- In the game (1.2.1, MelonLoader 0.7.5), with the window unfocused throughout: starting a new game, saving it, loading a save by name, buying walls, walking from the ground floor up the ramp to the second floor, and ordering, mounting and saving a rack in the Designer Room.
+
+Not tried: co-op sessions, and a minimised window (it draws nothing, so `live_screenshot` has no picture to take).
+
+Paths: siblings often share a name (every wall is called `wall`), so the second one is written `wall[1]`, the third `wall[2]`.
+
+Starting the game from a script: Steam may stop at its launch option dialog. Running `Data Center.exe` directly works when a file `steam_appid.txt` holding `4170200` sits next to it.
 
 Unofficial. Not affiliated with Waseku.
