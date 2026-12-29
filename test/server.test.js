@@ -2,6 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
+import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -108,7 +110,7 @@ test('server answers over stdio', needsGame, async () => {
   }))
   try {
     const { tools } = await client.listTools()
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['customers', 'export_dc_tools_data', 'game_info', 'list_saves', 'melon_log',
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['customers', 'export_dc_tools_data', 'game_info', 'list_saves', 'live_find_objects', 'live_inspect_object', 'live_status', 'melon_log',
       'save_summary', 'search_asset_strings', 'search_code_names', 'search_text', 'shop_items'])
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true && t.description.length > 20))
     const call = async (name, args = {}) => {
@@ -132,5 +134,46 @@ test('server answers over stdio', needsGame, async () => {
     assert.ok(lang.isError && /Available: /.test(lang.body))
   } finally {
     await client.close()
+  }
+})
+
+test('live tools reach a bridge through its info file and token', async () => {
+  // A stand-in for the in-game mod, in a throwaway "game folder", driven in a child process so the
+  // real install found by the other tests is not involved.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcmcp-live-'))
+  fs.mkdirSync(path.join(dir, 'Data Center_Data'))
+  fs.mkdirSync(path.join(dir, 'UserData'))
+  const token = 'AB12'.repeat(12)
+  const seen = []
+  const fake = http.createServer((req, res) => {
+    seen.push({ url: req.url, auth: req.headers.authorization, host: req.headers.host, origin: req.headers.origin })
+    const ok = req.headers.authorization === `Bearer ${token}`
+    res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(ok ? { total: 1, echo: req.url } : { error: 'Missing or wrong token' }))
+  })
+  await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve))
+  const port = fake.address().port
+  const run = (code) => new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, DATACENTER_DIR: dir }, cwd: path.dirname(fileURLToPath(import.meta.url)) })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.on('close', () => resolve(out.trim()))
+  })
+  const call = `import { live } from '../src/live.js'; try { console.log(JSON.stringify(await live('/find', { name: 'Rack 1', limit: 5, skipped: undefined }))) } catch (e) { console.log('ERR ' + e.message) }`
+  try {
+    assert.match(await run(call), /^ERR The game is not running with the bridge mod/)
+    fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port, token, pid: 1, version: 'test' }))
+    assert.deepEqual(JSON.parse(await run(call)), { total: 1, echo: '/find?name=Rack+1&limit=5' })
+    assert.deepEqual(seen.at(-1), { url: '/find?name=Rack+1&limit=5', auth: `Bearer ${token}`, host: `127.0.0.1:${port}`, origin: undefined })
+    fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port, token: 'CD34'.repeat(12), pid: 1 }))
+    assert.equal(await run(call), 'ERR Missing or wrong token')
+    fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port: 'http://example.com', token }))
+    assert.match(await run(call), /^ERR The bridge info file is malformed/)
+    await new Promise((resolve) => fake.close(resolve))
+    fs.writeFileSync(path.join(dir, 'UserData', 'datacenter-mcp-bridge.json'), JSON.stringify({ port, token }))
+    assert.match(await run(call), /^ERR No answer from the game on port/)
+  } finally {
+    fake.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

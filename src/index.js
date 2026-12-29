@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { gameInfo, melonLog } from './game.js'
 import { assetStrings, codeNames, customers, dcToolsExport, localization, search, shopItems } from './data.js'
 import { listSaves, saveSummary } from './saves.js'
+import { live } from './live.js'
 
 const server = new McpServer({ name: 'datacenter', version: '0.1.0' })
 
@@ -101,5 +102,29 @@ tool('melon_log', 'The last lines of MelonLoader/Latest.log, for debugging a mod
 tool('export_dc_tools_data',
   'Game data shaped for DC-Tools: customers in the layout of public/companies.json and prices in the layout of the rack calculator constants. Fields that cannot be read from the game files are null and listed in `notes`.',
   {}, () => dcToolsExport())
+
+// ── Live tools: need the game running with the bridge mod from bridge/ ──
+
+tool('live_status',
+  'Whether the running game answers through the bridge mod, and if so its product name, game version, Unity version, active scene, frame count and time scale. `frameUpdates: false` means the mod is loaded but cannot reach the game\'s main thread, so the other live tools will time out.',
+  {}, () => live('/status'))
+
+tool('live_find_objects',
+  'Find GameObjects in the running game\'s loaded scenes by name and/or by attached script type. Returns each object\'s hierarchy path (use it with live_inspect_object), whether it is active, its scene and its component type names. Searching by component looks at scripts (MonoBehaviours) only. The game freezes briefly while a large scene is scanned.',
+  {
+    name: z.string().min(1).max(100).optional().describe('Part of the GameObject name, case-insensitive'),
+    component: z.string().min(1).max(100).optional().describe('Part of a script type name, e.g. "NetworkSwitch" or "Server"'),
+    inactive: z.boolean().default(false).describe('Also return inactive objects'),
+    limit: z.number().int().min(1).max(200).default(50).describe('Maximum objects to return (1-200)'),
+  },
+  ({ name, component, inactive, limit }) => {
+    if (!name && !component) throw new Error('Pass `name` and/or `component`')
+    return live('/find', { name, component, inactive, limit })
+  })
+
+tool('live_inspect_object',
+  'One GameObject in the running game by hierarchy path: position, children, and every component with its fields and their current values as text (up to 150 fields per component, values cut at 200 characters). Read-only.',
+  { path: z.string().min(1).max(1000).describe('Hierarchy path from live_find_objects, e.g. "/Racks/Rack (3)/Server"') },
+  ({ path }) => live('/object', { path }))
 
 await server.connect(new StdioServerTransport())

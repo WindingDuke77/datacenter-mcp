@@ -68,8 +68,32 @@ The server never writes to the game folder or the saves folder. Tools take an as
 - `search_code_names` gives names only. For signatures, use the assemblies MelonLoader generates.
 - Customer subnet sizes and customer base types are not decoded.
 
-## Not included yet
+## Live bridge (experimental)
 
-A live bridge into the running game. The natural next step is a MelonLoader mod that exposes the running game to this server, so tools can inspect objects and run code in-game.
+`bridge/` is a MelonLoader mod that lets this server ask the running game questions. Three more tools use it:
+
+| Tool | What it returns |
+|---|---|
+| `live_status` | Whether the game answers, with its version and current scene |
+| `live_find_objects` | GameObjects in the loaded scenes, found by name or by attached script |
+| `live_inspect_object` | One object in detail: where it sits, plus every component's fields with their current values |
+
+Build it against your game folder, then copy the DLL into the game's `Mods` folder and start the game:
+
+```bash
+dotnet build bridge -c Release -p:GameDir="/path/to/Data Center"
+cp bridge/bin/Release/DataCenterMcpBridge.dll "/path/to/Data Center/Mods/"
+```
+
+Data Center 1.2 runs on Unity 6000.6, which needs MelonLoader 0.7.4 or newer.
+
+What the mod allows:
+
+- It listens on 127.0.0.1 only, on a random port.
+- Every request needs a token that the mod writes to `UserData/datacenter-mcp-bridge.json` when the game starts.
+- Requests from web pages are refused, and so is anything other than GET.
+- It reads game objects. It has no way to change them.
+
+Tested so far: the mod's network and token rules (`dotnet run --project bridge-test`) and this server's side of the conversation (`npm test`). The part that reads game objects has not been run inside the game yet.
 
 Unofficial. Not affiliated with Waseku.

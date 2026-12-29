@@ -1,1 +1,5 @@
 node_modules/
+bridge/bin/
+bridge/obj/
+bridge-test/bin/
+bridge-test/obj/
