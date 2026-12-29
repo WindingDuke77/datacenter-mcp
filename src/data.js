@@ -188,6 +188,15 @@ export const assetObjects = (key) => cached(assetPath(key), 'objects-v1', (buf) 
   components(buf, managers()).map((c) => ({ script: c.script, gameObject: c.gameObject, pathId: c.pathId, bytes: c.bytes.length })))
 
 export const codeConstants = () => cached(assetPath('metadata'), 'constants-v1', (buf) => constants(buf))
+// Which customers get a subnet or an internet request, by the order they are signed. The game keeps these as static
+// arrays, which the metadata stores as bare bytes with no name, so they are written out here and checked against
+// the file: after a game update that changes them the export says null instead of passing on old numbers.
+const SIGN_UPS = { subnetSignUps: [3, 7, 9, 11, 13, 15, 17], internetSignUps: [5, 10, 12, 16] }
+const signUps = () => cached(assetPath('metadata'), 'signups-v1', (buf) => Object.fromEntries(Object.entries(SIGN_UPS).map(([key, list]) => {
+  const bytes = Buffer.alloc(list.length * 4)
+  list.forEach((n, i) => bytes.writeInt32LE(n, i * 4))
+  return [key, buf.includes(bytes) ? list : null]
+})))
 export const codeStrings = () => cached(assetPath('metadata'), 'literals-v1', (buf) => stringLiterals(buf))
 
 // Shop items with the GUID that saves use as the key of an item's unlock state.
@@ -230,6 +239,7 @@ export function dcToolsExport() {
       'eolHours is the end of life the shop shows. Device prefabs carry a separate eolTime that differs for some items; which the game applies is not confirmed.',
       'storage.parityDisks comes from the game\'s storage tutorial text, not from a stored value.',
       'Usable IPs per app are not in the game files and are not exported.',
+      'serviceRequests: a customer\'s requests depend on the order it was signed, not on which customer it is. subnetSignUps and internetSignUps list the sign-up numbers (first customer signed = 1) that get that request; from networkFirstCustomer on every customer gets both. Storage requests start at storageFirstCustomer, only for System X and RISC apps, each for the larger of storageMinTB and storageTBPerAppValue x (app IOPS / 10,000) TB; a save shows that not every such app gets one, and the condition is not known. Checked against a save with all 34 customers.',
     ],
     iopsPerGbit: Math.round((anyServer.iops / anyServer.maxProcessingSpeed) / (anyModule.speedGbps / anyModule.speed)),
     serverPortGbit: anyServer.ports[0].speedGbps,
@@ -268,6 +278,7 @@ export function dcToolsExport() {
       reward: constant['ServiceRequests.SRMoneyReward'], incomePenaltyPerOpen: constant['ServiceRequests.IncomePenaltyPerOpenSR'],
       networkFirstCustomer: constant['ServiceRequests.AllNetworkSRsFirstCustomer'], storageFirstCustomer: constant['ServiceRequests.StorageSRFirstCustomer'],
       storageMinTB: constant['ServiceRequests.StorageSRMinTB'], storageTBPerAppValue: constant['ServiceRequests.StorageSRTBPerAppValue'],
+      subnetIopsShare: constant['CreateSubnetAndMoveServersSR.RequiredAppIOPSShare'], ...signUps(),
     },
     shopUnlocks: scene.shopGuids.map(({ guid, key }) => ({ guid, key: bare(key), name: shop.get(key)?.displayName ?? bare(key) })),
     wallUids: scene.wallUids,

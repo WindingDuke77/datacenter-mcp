@@ -152,6 +152,10 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
     [16, 8, 32, 2, 16, ['system', 'risc']])
   assert.deepEqual([out.storage.minDisksForRaid, out.storage.dataReductionRatio, out.storage.gbitPerTB, out.storage.disks.at(-1).gb], [6, 2.5, 1, 7680])
   assert.deepEqual([out.serviceRequests.reward, out.serviceRequests.incomePenaltyPerOpen], [10000, 0.25])
+  // Sign-up numbers seen in a save with all 34 customers: the 3rd got a subnet request, the 5th an internet request.
+  assert.deepEqual(out.serviceRequests.subnetSignUps, [3, 7, 9, 11, 13, 15, 17])
+  assert.deepEqual(out.serviceRequests.internetSignUps, [5, 10, 12, 16])
+  assert.equal(out.serviceRequests.subnetIopsShare, 0.5)
   assert.deepEqual([out.shopUnlocks.length, out.wallUids.length], [40, 631])
   assert.ok(out.shopUnlocks.every((u) => /^[0-9a-f-]{36}$/.test(u.guid) && u.name))
 })
