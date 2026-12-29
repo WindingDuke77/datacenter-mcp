@@ -1,6 +1,10 @@
 // Decodes game data out of the Unity asset files. Layouts were worked out from the shipped files and checked
 // against known in-game values (see test/); fields whose meaning is not confirmed are named "unknown".
-import { assetPath, cached } from './game.js'
+import fs from 'node:fs'
+import { assetPath, cached, findGame } from './game.js'
+import { declarations, loadTypes } from './assemblies.js'
+import { components, customerBases, hardware, shopGuids, wallUids } from './assets.js'
+import { constants, stringLiterals } from './metadata.js'
 
 const align = (p) => p + ((4 - (p % 4)) % 4)
 const PRINTABLE = /^[\x20-\x7e]*$/
@@ -29,9 +33,19 @@ export const assetStrings = (key) => cached(assetPath(key), 'strings-v1', (buf) 
 export const codeNames = () =>
   cached(assetPath('metadata'), 'names-v1', (buf) => printableStrings(buf, 3).map(([s]) => s).filter((s) => s.length <= 120))
 
+// The game's own classes with typed members, or null when MelonLoader has not generated its assemblies.
+export const gameDeclarations = () => (fs.existsSync(assetPath('gameAssembly'))
+  ? cached(assetPath('gameAssembly'), 'declarations-v2', (buf) => {
+    // Constant values live only in the IL2CPP metadata; the assembly knows the field, the metadata its value.
+    const values = new Map(codeConstants().map((c) => [`${c.owner}.${c.name}`, c.value]))
+    return declarations(loadTypes(buf)).map((d) => (d.kind === 'field' && values.has(d.name)
+      ? { ...d, kind: 'constant', declaration: `${d.declaration.replace(/^static /, 'const ')} = ${JSON.stringify(values.get(d.name))}` } : d))
+  }) : null)
+
 export function compile(pattern) {
   if (pattern.length > 200) throw new Error('Pattern too long (max 200 characters)')
-  try { return new RegExp(pattern, 'i') } catch (e) { throw new Error(e.message) }
+  // "m" so that ^ and $ also anchor at the comment line of a text entry.
+  try { return new RegExp(pattern, 'im') } catch (e) { throw new Error(e.message) }
 }
 
 // shortcut: a hostile pattern can still backtrack for a long time on a 2000-character line; fine for a local,
@@ -114,19 +128,29 @@ function namedRecords(buf, prefix, read) {
   return [...out.values()]
 }
 
-export const shopItems = () => cached(assetPath('sharedassets1'), 'shop-v1', (buf) =>
+// The game's ObjectInHand enum, which ShopItemSO.itemType holds. Server1U and Server2U are the 3U and 7U servers.
+const ITEM_TYPES = [null, 'Server1U', 'Server2U', 'Server3U', 'Switch', 'Rack', 'CableSpinner', 'PatchPanel', 'SFPModule', 'SFPBox',
+  'ModItem', 'Router', 'Firewall', 'TrashCan', 'StorageDisk', 'StorageBox', 'HBACard', 'StorageSwitch']
+
+// ShopItemSO fields in stored order: itemName, sprite, xpToUnlock, price, itemType, itemID, eol, isCustomColor.
+export const shopItems = () => cached(assetPath('sharedassets1'), 'shop-v2', (buf) =>
   namedRecords(buf, 'ShopItemSO_', (p) => {
     const name = readString(buf, p)
     if (!name) return null
     p = name.next + 12 // object pointer (icon)
     const [unlockXp, price, typeId, itemId] = [0, 4, 8, 12].map((o) => buf.readInt32LE(p + o))
+    const eol = buf.readFloatLE(p + 16)
     if (price < 0 || price > 10_000_000 || unlockXp < 0 || unlockXp > 10_000_000 || typeId < 0 || typeId > 200) return null
-    return { displayName: name.value || null, price, unlockXp, typeId, itemId }
+    return {
+      displayName: name.value || null, price, unlockXp, typeId, type: ITEM_TYPES[typeId] ?? null, itemId,
+      eolHours: eol > 0 && eol < 1000 ? eol : null, customColor: buf.readInt32LE(p + 20) === 1,
+    }
   }).sort((a, b) => a.typeId - b.typeId || a.itemId - b.itemId))
 
 export const SERVER_TYPES = ['system', 'risc', 'mainframe', 'gpu']
 
-export const customers = () => cached(assetPath('sharedassets1'), 'customers-v1', (buf) =>
+// CustomerItem fields in stored order: customerID, customerName, logo, appTypes, difficulty, reputation, sla, downtimeFinePerHour.
+export const customers = () => cached(assetPath('sharedassets1'), 'customers-v2', (buf) =>
   namedRecords(buf, 'CustomerItem_', (p) => {
     const id = buf.readInt32LE(p)
     const name = readString(buf, p + 4)
@@ -139,47 +163,113 @@ export const customers = () => cached(assetPath('sharedassets1'), 'customers-v1'
     return {
       id,
       name: name.value,
-      // Stored in units of 10,000 IOPS, in the order System X, RISC, Mainframe, GPU.
+      // appTypes: units of 10,000 IOPS, in the order System X, RISC, Mainframe, GPU.
       iops: Object.fromEntries(SERVER_TYPES.map((t, k) => [t, (units[k] ?? 0) * 10_000])),
       reputation: buf.readInt32LE(p + 4),
-      unknownInt1: buf.readInt32LE(p),
-      unknownFloat: Number(buf.readFloatLE(p + 8).toFixed(3)),
-      unknownInt2: buf.readInt32LE(p + 12),
+      difficulty: buf.readInt32LE(p),
+      sla: Number(buf.readFloatLE(p + 8).toFixed(3)),
+      downtimeFinePerHour: buf.readInt32LE(p + 12),
     }
   }).map(({ key, ...c }) => ({ ...c, assetName: key })).sort((a, b) => a.id - b.id))
 
-// Shop keys for the items DC-Tools prices. Server colours were matched to types by price against DC-Tools.
-const SERVER_KEYS = { system: 'Yellow', risc: 'Blue', mainframe: 'Purple', gpu: 'Green' }
+// ---- devices, scene objects, constants ------------------------------------------------------------------------------
 
+const managers = () => fs.readFileSync(assetPath('globalgamemanagers'))
+
+export const hardwareTable = () => cached(assetPath('sharedassets1'), 'hardware-v1', (buf) => hardware(buf, managers()))
+
+// What only the game scene holds: customer bases, the GUID of each shop card and the UID of each wall.
+export const sceneData = () => cached(assetPath('level1'), 'scene-v3', (buf) => {
+  const m = managers()
+  return { customerBases: customerBases(buf, m), shopGuids: shopGuids(buf, fs.readFileSync(assetPath('sharedassets1')), m), wallUids: wallUids(buf, m) }
+})
+
+export const assetObjects = (key) => cached(assetPath(key), 'objects-v1', (buf) =>
+  components(buf, managers()).map((c) => ({ script: c.script, gameObject: c.gameObject, pathId: c.pathId, bytes: c.bytes.length })))
+
+export const codeConstants = () => cached(assetPath('metadata'), 'constants-v1', (buf) => constants(buf))
+export const codeStrings = () => cached(assetPath('metadata'), 'literals-v1', (buf) => stringLiterals(buf))
+
+// Shop items with the GUID that saves use as the key of an item's unlock state.
+export function shopCatalogue() {
+  const guid = new Map(sceneData().shopGuids.map((g) => [g.key, g.guid]))
+  return shopItems().map((item) => ({ ...item, guid: guid.get(item.key) ?? null }))
+}
+
+// ---- export for DC-Tools ----------------------------------------------------------------------------------------
+
+const MODULE_KEYS = ['sfpRj45', 'sfpFiber10', 'sfpFiber25', 'qsfpFiber40'] // by sfpType
+
+// Everything the DC-Tools planner and save editor take from the game, in one object.
 export function dcToolsExport() {
-  const price = Object.fromEntries(shopItems().map((i) => [i.key, i.price]))
-  const p = (key) => price[`ShopItemSO_${key}`] ?? null
+  const hw = hardwareTable(), scene = sceneData()
+  const shop = new Map(shopItems().map((i) => [i.key, i]))
+  const constant = Object.fromEntries(codeConstants().map((c) => [`${c.owner}.${c.name}`, c.value]))
+  const bare = (key) => key.replace('ShopItemSO_', '')
+  const item = (shopKey, extra = {}) => {
+    const s = shop.get(shopKey)
+    if (!s) throw new Error(`No shop item ${shopKey}. The game's data layout has probably changed.`)
+    return { key: bare(shopKey), price: s.price, unlockXp: s.unlockXp, ...(s.eolHours ? { eolHours: s.eolHours } : {}), ...extra }
+  }
+  const count = (device, kind) => device.ports.filter((p) => p.kind === kind).reduce((n, p) => n + p.count, 0)
+  const network = (device, name) => {
+    const rj45 = device.ports.find((p) => p.kind === 'RJ45')
+    return item(device.shopKey, { name, sizeU: device.sizeInU, rj45: count(device, 'RJ45'), sfp: count(device, 'SFP'), qsfp: count(device, 'QSFP'), ...(rj45 ? { rj45Gbit: rj45.speedGbps } : {}) })
+  }
+  const plain = hw.switches.filter((s) => s.kind === 'switch')
+  const pick = (test, what) => plain.find(test) ?? (() => { throw new Error(`No ${what} among the game's switches. The game's data layout has probably changed.`) })()
+  const san = (device) => ({ ports: count(device, 'SAN'), portGbit: device.ports[0].sanSpeedGbit })
+  const [box] = hw.storage.boxes, [hba] = hw.storage.hbaCards, [sanSwitch] = hw.storage.switches
+  const anyServer = hw.servers[0], anyModule = hw.sfpModules[0]
+  const bases = new Map(scene.customerBases.map((b) => [b.customerBaseId, b]))
+
   return {
+    source: { buildId: findGame().buildId },
     notes: [
-      'customers: "switch", "image" and "usable_ips" are not decoded from the game files and are null; keep the existing values from companies.json.',
-      'customers: ids start at 1 as in companies.json (game id + 1).',
-      'prices: server colours map to types as Yellow=System X, Blue=RISC, Purple=Mainframe, Green=GPU; 1=3U, 2=7U.',
+      'iops, Gbit figures and iopsPerGbit rest on two factors that are inferred, not read: speed x 100,000 = IOPS (the shop card of a 3U server says 5000 IOPS) and speed x 5 = Gbit/s (the module names say 10, 25 and 40 Gbps).',
+      'eolHours is the end of life the shop shows. Device prefabs carry a separate eolTime that differs for some items; which the game applies is not confirmed.',
+      'storage.parityDisks comes from the game\'s storage tutorial text, not from a stored value.',
+      'Usable IPs per app are not in the game files and are not exported.',
     ],
+    iopsPerGbit: Math.round((anyServer.iops / anyServer.maxProcessingSpeed) / (anyModule.speedGbps / anyModule.speed)),
+    serverPortGbit: anyServer.ports[0].speedGbps,
     customers: customers().map((c) => ({
-      id: c.id + 1,
-      name: c.name,
-      switch: null,
-      rep: c.reputation,
-      image: null,
-      requirements: Object.fromEntries(SERVER_TYPES.map((t) => [t, { iops: c.iops[t], usable_ips: null }])),
+      id: c.id, name: c.name.trim(), reputation: c.reputation, difficulty: c.difficulty, finePerHour: c.downtimeFinePerHour,
+      basePorts: bases.get(c.id)?.portCount ?? null,
+      // Cages of the customer base that come with a copper SFP+ module already in them.
+      baseFittedModules: (bases.get(c.id)?.ports ?? []).filter((p) => p.sfpTypeInserted === 0).reduce((n, p) => n + p.count, 0),
+      apps: Object.fromEntries(SERVER_TYPES.filter((t) => c.iops[t] > 0).map((t) => [t, { iops: c.iops[t] }])),
     })),
-    prices: {
-      SERVER_PRICES: Object.fromEntries(Object.entries(SERVER_KEYS).map(([t, colour]) => [t, { '3u': p(`Server_${colour}1`), '7u': p(`Server_${colour}2`) }])),
-      SWITCH_PRICES: { tor: p('Switch_16RJ'), core: p('Switch_32QSFP'), agg: p('Switch_4QSFP_16SFP'), sfp4: p('Switch_4SFP') },
-      RACK_PRICE: p('Rack47U'),
-      MODULE_PRICES: { sfp_pack: p('SFP_RJ45'), sfp_fiber10_pack: p('SFP_Fiber10'), sfp28_fiber25_pack: p('SFP_Fiber25'), qsfp_pack: p('SFP_Fiber40') },
-      ROUTER_PRICE: p('Router_4QSFP_16SFP 1'),
-      FIREWALL_PRICE: p('Firewall_4QSFP_16SFP 2'),
-      STORAGE_PRICES: {
-        box: p('StorageBox3U'), hba: p('StorageHBA'), switch: p('StorageSwitch'),
-        disks: Object.fromEntries(['480GB', '960GB', '1.92TB', '3.84TB', '7.68TB'].map((d) => [d, p(`StorageDisk${d}`)])),
-      },
-      all: price,
+    servers: Object.fromEntries(SERVER_TYPES.map((type, k) => [type, Object.fromEntries(hw.servers.filter((s) => s.serverType === k)
+      .map((s) => [`${s.sizeInU}u`, item(s.shopKey, { iops: s.iops, sizeU: s.sizeInU })]))])),
+    switches: {
+      access: network(pick((s) => count(s, 'RJ45') > 0, 'RJ45 switch'), '16 x RJ45 switch'),
+      sfp4: network(pick((s) => count(s, 'SFP') > 0 && !count(s, 'QSFP'), 'SFP switch'), '4 x SFP switch'),
+      aggregation: network(pick((s) => count(s, 'SFP') > 0 && count(s, 'QSFP') > 0, 'SFP and QSFP switch'), '16 x SFP + 4 x QSFP switch'),
+      core: network(pick((s) => count(s, 'QSFP') > 0 && !count(s, 'SFP'), 'QSFP switch'), '32 x QSFP switch'),
+      router: network(hw.switches.find((s) => s.kind === 'router'), 'Router'),
+      firewall: network(hw.switches.find((s) => s.kind === 'firewall'), 'Firewall'),
     },
+    modules: Object.fromEntries(hw.sfpModules.map((m) => [MODULE_KEYS[m.sfpType], item(m.shopKey, {
+      name: (shop.get(m.shopKey).displayName ?? m.name).replace(/^\d+x /, ''),
+      slot: m.sfpType === 3 ? 'qsfp' : 'sfp', gbit: m.speedGbps, medium: m.sfpType === 0 ? 'copper' : 'fibre', packSize: m.modulesPerBox,
+    })])),
+    rack: item('ShopItemSO_Rack47U', { name: 'Rack 47U', sizeU: hw.racks[0].positions }),
+    patchPanels: hw.patchPanels.map((p) => item(p.shopKey, { name: shop.get(p.shopKey).displayName, sizeU: p.sizeInU, rj45: count(p, 'RJ45'), fibre: count(p, 'fibre') })),
+    storage: {
+      disks: hw.storage.disks.map((disk) => item(disk.shopKey, { name: shop.get(disk.shopKey).displayName, gb: disk.capacityGB })),
+      box: item(box.shopKey, { name: shop.get(box.shopKey).displayName, sizeU: box.sizeInU, slots: box.diskSlots, ...san(box) }),
+      hba: item(hba.shopKey, { name: shop.get(hba.shopKey).displayName, ...san(hba), serverTypes: SERVER_TYPES.filter((_, k) => hw.servers.some((s) => s.serverType === k && s.hasHbaSlot)) }),
+      switch: item(sanSwitch.shopKey, { name: shop.get(sanSwitch.shopKey).displayName, sizeU: sanSwitch.sizeInU, ...san(sanSwitch) }),
+      minDisksForRaid: constant['StorageBox.MinDisksForRaid'], parityDisks: 2,
+      dataReductionRatio: constant['StorageBox.DataReductionRatio'], gbitPerTB: constant['SanNetwork.GbitPerTB'],
+    },
+    serviceRequests: {
+      reward: constant['ServiceRequests.SRMoneyReward'], incomePenaltyPerOpen: constant['ServiceRequests.IncomePenaltyPerOpenSR'],
+      networkFirstCustomer: constant['ServiceRequests.AllNetworkSRsFirstCustomer'], storageFirstCustomer: constant['ServiceRequests.StorageSRFirstCustomer'],
+      storageMinTB: constant['ServiceRequests.StorageSRMinTB'], storageTBPerAppValue: constant['ServiceRequests.StorageSRTBPerAppValue'],
+    },
+    shopUnlocks: scene.shopGuids.map(({ guid, key }) => ({ guid, key: bare(key), name: shop.get(key)?.displayName ?? bare(key) })),
+    wallUids: scene.wallUids,
   }
 }
