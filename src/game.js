@@ -108,18 +108,32 @@ export function savePath(file) {
   return full
 }
 
-// Derived data is cached outside the game folder, keyed by the source file's path, size and mtime.
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+
+// A folder of the user's own, not the temp folder, which other users of the machine can write to on Linux.
+export const cacheDir = () => path.join(process.platform === 'win32'
+  ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+  : path.join(os.homedir(), '.cache'), 'datacenter-mcp-cache')
+
+// Derived data is cached outside the game folder, keyed by this server's version, the tag, and the path, size and
+// mtime of the source file and of every other file in `deps` that `compute` reads.
 const memo = new Map()
-export function cached(file, tag, compute) {
-  const stat = fs.statSync(file)
-  const key = crypto.createHash('sha1').update(`${file}|${stat.size}|${stat.mtimeMs}|${tag}`).digest('hex')
+export function cached(file, tag, compute, deps = []) {
+  let stamps
+  try {
+    stamps = [file, ...deps].map((f) => { const stat = fs.statSync(f); return `${f}|${stat.size}|${stat.mtimeMs}` })
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e
+    throw new Error(`Game file missing: ${path.basename(e.path)}. Verify the game's files in Steam.`)
+  }
+  const key = crypto.createHash('sha1').update([VERSION, tag, ...stamps].join('|')).digest('hex')
   if (memo.has(key)) return memo.get(key)
-  const cacheFile = path.join(os.tmpdir(), 'datacenter-mcp-cache', `${key}.json`)
+  const cacheFile = path.join(cacheDir(), `${key}.json`)
   let value
   try { value = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) } catch {
     value = compute(fs.readFileSync(file))
     try {
-      fs.mkdirSync(path.dirname(cacheFile), { recursive: true })
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 })
       fs.writeFileSync(cacheFile, JSON.stringify(value))
     } catch { /* cache is optional */ }
   }
@@ -166,10 +180,11 @@ export function gameInfo() {
   }
 }
 
+// `filter` takes every line and returns the ones to keep.
 export function melonLog(lines, filter) {
   const file = path.join(findGame().dir, 'MelonLoader', 'Latest.log')
   if (!fs.existsSync(file)) throw new Error('No MelonLoader/Latest.log. MelonLoader is not installed or the game has not been run with it.')
   const all = fs.readFileSync(file, 'utf8').split(/\r?\n/)
-  const kept = filter ? all.filter((line) => filter.test(line.slice(0, 2000))) : all
+  const kept = filter ? filter(all) : all
   return { file, modified: fs.statSync(file).mtime.toISOString(), totalLines: all.length, matchedLines: kept.length, lines: kept.slice(-lines) }
 }

@@ -9,9 +9,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { findGame, savePath, assetPath } from '../src/game.js'
-import { codeNames, compile, customers, dcToolsExport, gameDeclarations, localization, parseCsv, search, shopItems } from '../src/data.js'
+import { cacheDir, cached, findGame, savePath, assetPath } from '../src/game.js'
+import { codeNames, compile, complete, customers, dcToolsExport, gameDeclarations, hardwareTable, languageTables, localization, parseCsv, readCustomers, search, shopItems } from '../src/data.js'
 import { loadTypes } from '../src/assemblies.js'
+import { INFERRED } from '../src/assets.js'
 import { listSaves, saveObjects, saveSummary } from '../src/saves.js'
 import { parse } from '../src/nrbf.js'
 
@@ -21,6 +22,27 @@ const needsGame = { skip: game ? false : 'Data Center is not installed' }
 let saves = []
 try { saves = listSaves() } catch { /* no saves folder */ }
 const needsSave = { skip: saves.length ? false : 'no save files found' }
+
+// Pieces of a BinaryFormatter stream: a 32-bit number, and a string behind its 7-bit-encoded length.
+const int = (n) => { const b = Buffer.alloc(4); b.writeInt32LE(n); return b }
+const str = (s) => {
+  const length = []
+  for (let n = s.length; ; n >>>= 7) { length.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0)); if (n <= 0x7f) break }
+  return Buffer.concat([Buffer.from(length), Buffer.from(s)])
+}
+// A stream as far as its root object, a SaveData whose one member `x` refers to object 2.
+const rootWithX = () => [Buffer.from([0]), int(1), int(-1), int(1), int(0), Buffer.from([12]), int(99), str('Assembly-CSharp'),
+  Buffer.from([5]), int(1), str('SaveData'), int(1), str('x'), Buffer.from([2]), int(99), Buffer.from([9]), int(2)]
+// Runs `body` with the saves folder pointed at a new folder in the OS temp folder.
+const withSaves = (body) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcmcp-'))
+  const before = process.env.DATACENTER_SAVES
+  process.env.DATACENTER_SAVES = dir
+  try { body(dir) } finally {
+    if (before === undefined) delete process.env.DATACENTER_SAVES; else process.env.DATACENTER_SAVES = before
+    fs.rmSync(dir, { recursive: true })
+  }
+}
 
 test('parseCsv handles quotes, escaped quotes, commas and CRLF', () => {
   assert.deepEqual(parseCsv('uid,string,description\r\n1,New Game,\r\n2,"a, ""b""",note, more\r\n'),
@@ -32,6 +54,46 @@ test('invalid and oversized patterns are rejected', () => {
   assert.throws(() => compile('a'.repeat(201)), /too long/)
   assert.deepEqual(search(['Alpha', 'beta', 'alphabet'], '^alpha', 1), { total: 2, returned: 1, results: ['Alpha'] })
   assert.equal(search(['Some text\nSR long desc'], '^SR', 5).total, 1)
+})
+
+test('a search reads the whole of a long text, and a pattern that backtracks without end is stopped', () => {
+  const long = [`${'x'.repeat(5000)} needle\ncomment`]
+  assert.deepEqual([search(long, 'needle', 5).total, search(long, '^comment$', 5).total], [1, 1])
+  assert.throws(() => search(['a'.repeat(40)], '^(\\w+\\s?)+#', 5), /took more than 2 seconds to match and was stopped/)
+})
+
+test('the cache is per user and follows every file a result depends on', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcmcp-cache-'))
+  const before = { LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME }
+  Object.assign(process.env, { LOCALAPPDATA: dir, HOME: dir })
+  try {
+    const [file, dep] = ['a.bin', 'b.bin'].map((name) => path.join(dir, name))
+    fs.writeFileSync(file, 'a')
+    fs.writeFileSync(dep, 'b')
+    let runs = 0
+    const get = () => cached(file, 'test', () => ({ runs: ++runs }), [dep])
+    assert.deepEqual([get(), get()], [{ runs: 1 }, { runs: 1 }])
+    fs.writeFileSync(dep, 'bb')
+    assert.deepEqual(get(), { runs: 2 })
+    assert.ok(cacheDir().startsWith(dir))
+    assert.equal(fs.readdirSync(cacheDir()).length, 2)
+    assert.throws(() => cached(path.join(dir, 'gone.bin'), 'test', () => 1), /^Error: Game file missing: gone\.bin\./)
+  } finally {
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value
+    fs.rmSync(dir, { recursive: true })
+  }
+})
+
+test('a shop or customer list that lost a record is an error, and names are read as UTF-8', () => {
+  const text = (s) => { const b = Buffer.from(s); return Buffer.concat([int(b.length), b, Buffer.alloc((4 - (b.length % 4)) % 4)]) }
+  const float = (n) => { const b = Buffer.alloc(4); b.writeFloatLE(n); return b }
+  const customer = (key, id, name) => Buffer.concat([text(key), int(id), text(name), Buffer.alloc(12), int(4), int(4), int(0), int(0), int(0), int(1), int(0), float(90), int(50)])
+  const file = Buffer.concat([customer('CustomerItem_Plain', 0, 'Plain Hosting'), customer('CustomerItem_Cafe', 1, 'Caf\u00e9 Z\u00fcrich Hosting'), Buffer.alloc(128)])
+  assert.deepEqual(readCustomers(file).map((c) => [c.id, c.name]), [[0, 'Plain Hosting'], [1, 'Caf\u00e9 Z\u00fcrich Hosting']])
+  assert.deepEqual(complete([1, 2], 2, 'CustomerItem'), [1, 2])
+  assert.throws(() => complete([1], 2, 'CustomerItem'), /Read 1 of the 2 CustomerItem objects/)
+  assert.throws(() => complete([], 0, 'ShopItemSO'), /Read 0 of the 0 ShopItemSO objects/)
+  assert.throws(() => languageTables(Buffer.alloc(64)), /No language tables found/)
 })
 
 test('save and asset arguments cannot leave their folders', () => {
@@ -52,8 +114,6 @@ test('save and asset arguments cannot leave their folders', () => {
 })
 
 test('a BinaryFormatter stream is read, and a damaged one is refused', () => {
-  const int = (n) => { const b = Buffer.alloc(4); b.writeInt32LE(n); return b }
-  const str = (s) => Buffer.concat([Buffer.from([s.length]), Buffer.from(s)])
   const list = 'System.Collections.Generic.List`1[[Rule]]'
   const stream = Buffer.concat([
     Buffer.from([0]), int(1), int(-1), int(1), int(0), // header, root object id 1
@@ -71,6 +131,8 @@ test('a BinaryFormatter stream is read, and a damaged one is refused', () => {
   ])
   const { root, byClass, classes, plain } = parse(stream)
   assert.deepEqual(plain(root), { version: 8, nameOfSave: 'Base', rules: [{ port: 443 }], spare: null })
+  // An unexpanded List says how many items it holds, not the size of the array behind it (4 here).
+  assert.equal(plain(root, 1).rules, '[1 items]')
   assert.equal(byClass.get('Rule').length, 1)
   assert.deepEqual(classes.get('Rule'), [{ name: 'port', kind: 0, detail: 8 }])
   assert.throws(() => parse(stream.subarray(0, stream.length - 20)), /Not a readable save/)
@@ -78,6 +140,46 @@ test('a BinaryFormatter stream is read, and a damaged one is refused', () => {
   const huge = Buffer.from(stream)
   huge.writeInt32LE(0x7fffffff, huge.indexOf(Buffer.from([7, 5, 0, 0, 0])) + 10) // array length far past the file
   assert.throws(() => parse(huge), /Not a readable save/)
+})
+
+test('a small save cannot declare or unfold into millions of values', () => {
+  // 14 bytes each: an array of 5,000,000 items filled by one run of nulls.
+  const nulls = rootWithX()
+  for (let k = 0; k < 5; k++) nulls.push(Buffer.from([16]), int(2 + k), int(5_000_000), Buffer.from([14]), int(5_000_000))
+  assert.throws(() => parse(Buffer.concat([...nulls, Buffer.from([11])])), /Not a readable save: more than 20000000 array items and members/)
+  // Members count too: three such arrays, then 600 objects of a class with 10,000 members stored as nulls.
+  const wide = rootWithX()
+  for (let k = 0; k < 3; k++) wide.push(Buffer.from([16]), int(2 + k), int(5_000_000), Buffer.from([14]), int(5_000_000))
+  const names = Array.from({ length: 10_000 }, (_, k) => str(`m${k}`))
+  wide.push(Buffer.from([5]), int(10), str('Wide'), int(10_000), ...names, Buffer.alloc(10_000), Buffer.alloc(10_000, 17), int(99))
+  for (let k = 1; k < 600; k++) wide.push(Buffer.from([1]), int(10 + k), int(10))
+  assert.throws(() => parse(Buffer.concat([...wide, Buffer.from([11])])), /more than 20000000 array items and members/)
+  // Four arrays of 300 references, each to the next: 27 million values when followed four levels down.
+  const refs = rootWithX()
+  for (let level = 0; level < 4; level++) refs.push(Buffer.from([16]), int(2 + level), int(300), ...Array.from({ length: 300 }, () => [Buffer.from([9]), int(3 + level)]).flat())
+  refs.push(Buffer.from([6]), int(6), str('leaf'), Buffer.from([11]))
+  const { root, plain } = parse(Buffer.concat(refs))
+  assert.throws(() => plain(root), (e) => e instanceof RangeError && /too large to show in one answer/.test(e.message))
+  // save_objects then answers with fewer levels instead of failing.
+  withSaves((dir) => {
+    fs.writeFileSync(path.join(dir, 'refs.save'), Buffer.concat(refs))
+    const answer = saveObjects('refs.save', 'SaveData', 1, 0)
+    assert.deepEqual([answer.depth, answer.objects[0].x.length, answer.objects[0].x[0]], [2, 300, '[300 items]'])
+  })
+})
+
+test('save_objects reports the depth it used, and returns fewer objects when one level is still too large', () => {
+  const stream = rootWithX()
+  stream.push(Buffer.from([16]), int(2), int(200), Buffer.from([5]), int(10), str('NoteSaveData'), int(1), str('text'), Buffer.from([1]), int(99), Buffer.from([6]), int(1000), str('n'.repeat(1000)))
+  for (let k = 1; k < 200; k++) stream.push(Buffer.from([1]), int(10 + k), int(10), Buffer.from([6]), int(1000 + k), str('n'.repeat(1000)))
+  withSaves((dir) => {
+    fs.writeFileSync(path.join(dir, 'notes.save'), Buffer.concat([...stream, Buffer.from([11])]))
+    const answer = saveObjects('notes.save', 'NoteSaveData', 200, 0)
+    assert.deepEqual([answer.total, answer.depth, answer.returned, answer.objects[0].text.length], [200, 1, 100, 1000])
+    assert.ok(JSON.stringify(answer.objects).length <= 150_000)
+    assert.match(answer.note, /^Cut to 100 objects .* offset 100\.$/)
+    assert.equal(saveObjects('notes.save', 'NoteSaveData', 50, 100).note, undefined)
+  })
 })
 
 test('shop prices match known in-game values', needsGame, () => {
@@ -156,6 +258,9 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
   assert.deepEqual(out.serviceRequests.subnetSignUps, [3, 7, 9, 11, 13, 15, 17])
   assert.deepEqual(out.serviceRequests.internetSignUps, [5, 10, 12, 16])
   assert.equal(out.serviceRequests.subnetIopsShare, 0.5)
+  assert.ok(out.notes.some((note) => note.includes('assumes base N hosts customer N')))
+  // The wording about inferred values comes from the code, not from what an older version cached.
+  assert.deepEqual(hardwareTable().inferred, INFERRED)
   assert.deepEqual([out.shopUnlocks.length, out.wallUids.length], [40, 631])
   assert.ok(out.shopUnlocks.every((u) => /^[0-9a-f-]{36}$/.test(u.guid) && u.name))
 })
@@ -223,7 +328,9 @@ test('server answers over stdio', needsGame, async () => {
       assert.deepEqual(reward.body.results, [{ name: 'ServiceRequests.SRMoneyReward', kind: 'constant', declaration: 'const float SRMoneyReward = 10000' }])
     }
     const strings = await call('search_code_strings', { pattern: '^\\[ModLoader\\] No config', limit: 3 })
-    assert.ok(strings.body.returned >= 1 && strings.body.results[0].startsWith('[ModLoader] No config'))
+    assert.ok(strings.body.returned >= 1 && strings.body.results[0].text.startsWith('[ModLoader] No config') && !strings.body.results[0].truncated)
+    const json = await call('search_code_strings', { pattern: '^\\{\\s+"version": 1', max_chars: 100 })
+    assert.ok(json.body.returned >= 1 && json.body.results.every((r) => r.text.length === 100 && r.truncated))
     const firewall = (await call('shop_items')).body.find((i) => i.type === 'Firewall')
     assert.match(firewall.guid, /^[0-9a-f-]{36}$/)
     assert.deepEqual((await call('hardware')).body.storage.boxes[0].diskSlots, 16)

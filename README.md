@@ -64,7 +64,7 @@ The server looks up Steam's library folders and finds app 4170200 by itself. Set
 
 ## Read-only
 
-The server never writes to the game folder or the saves folder. Tools take an asset name from a fixed list or a bare save file name, never a path. Indexes of the larger files are cached in the system temp folder under `datacenter-mcp-cache` and rebuilt when the game updates.
+The server never writes to the game folder or the saves folder. Tools take an asset name from a fixed list or a bare save file name, never a path. Indexes of the larger files are cached in `datacenter-mcp-cache`, under `%LOCALAPPDATA%` on Windows and `~/.cache` elsewhere, and rebuilt when the game or this server updates.
 
 ## Limits
 

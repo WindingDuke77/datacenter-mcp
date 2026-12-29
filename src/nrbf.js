@@ -3,6 +3,10 @@
 
 const MAX_ARRAY = 5_000_000
 const MAX_DEPTH = 200
+// Nulls take no bytes in the file, so a few bytes can declare millions of array items or members. Both limits are
+// far above a real save (the largest seen, 4 MB, holds under a million slots).
+const MAX_SLOTS = 20_000_000
+const MAX_NODES = 2_000_000
 
 class Ref { constructor(id) { this.id = id } }
 class Nulls { constructor(count) { this.count = count } }
@@ -12,9 +16,9 @@ const END = Symbol('end')
 //   root     the top object as { class, values }, values holding primitives, Refs, arrays and nested objects
 //   byClass  class name -> the objects of it that can be reached from the root, in stored order
 //   classes  class name -> [{ name, kind, detail }] as declared in the stream
-//   plain    (value, depth) -> the value with references followed, Lists and Dictionaries unwrapped
+//   plain    (value, depth, budget) -> the value with references followed, Lists and Dictionaries unwrapped
 export function parse(buf) {
-  let p = 0, depth = 0
+  let p = 0, depth = 0, slots = 0
   const objects = new Map()
   const metaById = new Map()
   const classes = new Map()
@@ -25,6 +29,8 @@ export function parse(buf) {
   const fixed = (size, read) => { need(size); p += size; return read.call(buf, p - size) }
   const big = (read) => { const v = fixed(8, read); return Number.isSafeInteger(Number(v)) ? Number(v) : String(v) }
   const length = () => { const n = i32(); if (n < 0 || n > MAX_ARRAY) fail(`array length ${n}`); return n }
+  // Counts every array item and object member the stream declares, whether or not it takes bytes.
+  const claim = (n) => { if ((slots += n) > MAX_SLOTS) fail(`more than ${MAX_SLOTS} array items and members`); return n }
   const str = () => {
     let len = 0
     for (let shift = 0; shift < 35; shift += 7) {
@@ -79,6 +85,7 @@ export function parse(buf) {
 
   function instance(id, meta) {
     if (!meta) fail('object refers to a class that was not declared')
+    claim(meta.members.length)
     const object = { class: meta.name, values: {} }
     objects.set(id, object)
     let skip = 0
@@ -117,6 +124,7 @@ export function parse(buf) {
           let total = 1
           for (let k = 0; k < rank; k++) total *= length()
           if (total > MAX_ARRAY) fail(`array length ${total}`)
+          claim(total)
           if (shape >= 3) for (let k = 0; k < rank; k++) i32() // lower bounds
           const kind = u8(), detail = typeDetail(kind)
           const items = kind === 0 ? Array.from({ length: total }, () => primitive(detail)) : elements(total)
@@ -131,12 +139,12 @@ export function parse(buf) {
         case 13: return new Nulls(u8())
         case 14: return new Nulls(i32())
         case 15: {
-          const id = i32(), count = length(), kind = u8()
+          const id = i32(), count = claim(length()), kind = u8()
           const items = Array.from({ length: count }, () => primitive(kind))
           objects.set(id, items)
           return items
         }
-        case 16: case 17: { const id = i32(), items = elements(length()); objects.set(id, items); return items }
+        case 16: case 17: { const id = i32(), items = elements(claim(length())); objects.set(id, items); return items }
         default: return fail(`unsupported record type ${type}`)
       }
     } finally { depth-- }
@@ -149,18 +157,26 @@ export function parse(buf) {
   const root = objects.get(rootId)
   if (!root || !root.values) fail('no root object')
 
-  const plain = (value, levels = 4) => {
+  // `budget` is shared by the calls that build one answer: references can make a small save unfold without end,
+  // so the walk stops with a RangeError once it has visited `budget.left` values.
+  const plain = (value, levels = 4, budget = { left: MAX_NODES }) => {
+    if (--budget.left < 0) throw new RangeError('This part of the save is too large to show in one answer')
     const v = value instanceof Ref ? objects.get(value.id) ?? null : value
     if (v === null || typeof v !== 'object') return v
-    if (Array.isArray(v)) return levels > 0 ? v.map((item) => plain(item, levels - 1)) : `[${v.length} items]`
+    if (Array.isArray(v)) return levels > 0 ? v.map((item) => plain(item, levels - 1, budget)) : `[${v.length} items]`
     const m = v.values
-    // A List keeps spare capacity after its items; a Dictionary with no entries has no KeyValuePairs member.
-    if (v.class.startsWith('System.Collections.Generic.List`1')) { const items = plain(m._items, levels); return Array.isArray(items) ? items.slice(0, m._size) : items }
-    if (v.class.startsWith('System.Collections.Generic.Dictionary`2')) return m.KeyValuePairs === undefined ? [] : plain(m.KeyValuePairs, levels)
+    // A List keeps spare capacity after its items, so its count is _size, not the length of the array behind it;
+    // a Dictionary with no entries has no KeyValuePairs member.
+    if (v.class.startsWith('System.Collections.Generic.List`1')) {
+      if (levels <= 0) return `[${m._size} items]`
+      const items = plain(m._items, levels, budget)
+      return Array.isArray(items) ? items.slice(0, m._size) : items
+    }
+    if (v.class.startsWith('System.Collections.Generic.Dictionary`2')) return m.KeyValuePairs === undefined ? [] : plain(m.KeyValuePairs, levels, budget)
     const members = Object.keys(m)
     if (members.length === 1 && members[0] === 'value__') return m.value__ // an enum
     if (levels <= 0) return `<${v.class}>`
-    return Object.fromEntries(Object.entries(m).map(([name, item]) => [name, plain(item, levels - 1)]))
+    return Object.fromEntries(Object.entries(m).map(([name, item]) => [name, plain(item, levels - 1, budget)]))
   }
 
   // Collected by walking from the root, not while reading: the array behind a List of structs also holds

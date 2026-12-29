@@ -4,14 +4,14 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { gameInfo, melonLog } from './game.js'
-import { assetObjects, assetStrings, codeNames, codeStrings, compile, customers, dcToolsExport, gameDeclarations, hardwareTable, localization, search, shopCatalogue } from './data.js'
+import { assetObjects, assetStrings, codeNames, codeStrings, customers, dcToolsExport, gameDeclarations, hardwareTable, localization, search, shopCatalogue } from './data.js'
 import { listSaves, saveObjects, saveSummary } from './saves.js'
 import { live } from './live.js'
 
 const server = new McpServer({ name: 'datacenter', version: '0.1.0' })
 
 const limit = z.number().int().min(1).max(300).default(50).describe('Maximum results to return (1-300)')
-const pattern = z.string().min(1).max(200).describe('Regular expression, case-insensitive')
+const pattern = z.string().min(1).max(200).describe('Regular expression, case-insensitive. A search that takes more than 2 seconds is stopped with an error')
 
 function tool(name, description, inputSchema, run) {
   server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: true } }, async (args) => {
@@ -76,9 +76,17 @@ tool('search_code_names',
   })
 
 tool('search_code_strings',
-  'Search the string literals compiled into the game and its libraries (IL2CPP metadata): log messages, file and folder names, format strings, keys. Useful for finding what a log line means, which files the game reads, or the exact text a method compares against. Strings only: not which method uses them.',
-  { pattern, limit },
-  ({ pattern, limit }) => search(codeStrings(), pattern, limit))
+  'Search the string literals compiled into the game and its libraries (IL2CPP metadata): log messages, file and folder names, format strings, keys. Useful for finding what a log line means, which files the game reads, or the exact text a method compares against. Each result is `text`, cut to `max_chars`, and `truncated` (two literals are whole JSON files of over 30,000 characters). Strings only: not which method uses them.',
+  {
+    pattern,
+    max_chars: z.number().int().min(50).max(20000).default(2000).describe('Cut each returned string to this many characters'),
+    limit,
+  },
+  ({ pattern, max_chars, limit }) => {
+    const found = search(codeStrings(), pattern, limit)
+    found.results = found.results.map((s) => ({ text: s.slice(0, max_chars), truncated: s.length > max_chars }))
+    return found
+  })
 
 tool('hardware',
   'The game\'s devices decoded from their prefabs: servers (type, size in U, IOPS, end of life, ports, whether an HBA card fits), switches including the router and firewall (ports by kind), patch panels, SFP modules (speed, modules per box), storage (disk capacities, storage box slots and SAN ports, HBA card, storage switch) and the rack. Each device carries the shop key that joins it to shop_items. Field names are the game\'s own where known; `inferred` lists the values that are derived (IOPS and Gbit/s figures) rather than read.',
@@ -130,7 +138,7 @@ tool('save_summary',
   ({ file, classes }) => saveSummary(file, classes))
 
 tool('save_objects',
-  'The objects of one game class stored in a save, with their values, without changing the save: for example ServerSaveData (id, customer, IP, type, rack position, wear), SwitchSaveData, RouterSaveData, FirewallSaveData, CableSaveData, CustomerBaseSaveData (subnets and VLANs per app, timers), TechnicianSaveData, ModItemSaveData, SaveData (the root). Objects come in stored order; lists and dictionaries nested inside are included up to four levels deep (`depth` in the answer; fewer when the answer would pass about 150,000 characters), deeper ones are shown as a placeholder such as "[216 items]", so ask for the nested class by name or lower `limit`. Take class names from save_summary\'s `objectCounts`. Routers, firewalls and storage devices have not been seen in a real save, so their output is unchecked.',
+  'The objects of one game class stored in a save, with their values, without changing the save: for example ServerSaveData (id, customer, IP, type, rack position, wear), SwitchSaveData, RouterSaveData, FirewallSaveData, CableSaveData, CustomerBaseSaveData (subnets and VLANs per app, timers), TechnicianSaveData, ModItemSaveData, SaveData (the root). Objects come in stored order; lists and dictionaries nested inside are included up to four levels deep (`depth` in the answer; fewer when the answer would pass about 150,000 characters), deeper ones are shown as a placeholder such as "[216 items]", so ask for the nested class by name or lower `limit`. When one level is still too much the answer holds fewer objects than asked for and a `note` gives the offset to continue from. Take class names from save_summary\'s `objectCounts`. Routers, firewalls and storage devices have not been seen in a real save, so their output is unchecked.',
   {
     file: z.string().min(1).max(200).describe('File name from list_saves'),
     class: z.string().regex(/^[A-Za-z_][\w.+`]{0,79}$/).describe('Class name from save_summary objectCounts, e.g. "ServerSaveData"'),
@@ -144,7 +152,7 @@ tool('melon_log', 'The last lines of MelonLoader/Latest.log, for debugging a mod
     lines: z.number().int().min(1).max(400).default(80).describe('How many lines from the end'),
     pattern: pattern.optional(),
   },
-  ({ lines, pattern }) => melonLog(lines, pattern && compile(pattern)))
+  ({ lines, pattern }) => melonLog(lines, pattern && ((all) => search(all, pattern, Infinity).results)))
 
 tool('export_dc_tools_data',
   'Everything the DC-Tools site takes from the game, in one object (also printed by `npm run export`): customers with their apps and customer base size, servers, switches, router and firewall, SFP modules, rack, patch panels, storage devices and rules, service request constants, the shop item behind each unlock GUID, and the wall UIDs. `notes` says which figures are inferred and what is not in the game files.',
