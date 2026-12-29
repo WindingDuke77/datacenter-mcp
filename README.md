@@ -94,6 +94,8 @@ What the mod allows:
 - Requests from web pages are refused, and so is anything other than GET.
 - It reads game objects. It has no way to change them.
 
-Tested so far: the mod's network and token rules (`dotnet run --project bridge-test`) and this server's side of the conversation (`npm test`). The part that reads game objects has not been run inside the game yet.
+Tested so far: the mod's network and token rules (`dotnet run --project bridge-test`), this server's side of the conversation (`npm test`), and all three tools against the game's main menu (game 1.2.1, MelonLoader 0.7.5). It has not been tried in a large loaded save, where a search has far more objects to walk.
+
+Two objects can share one hierarchy path. `live_inspect_object` then returns the first.
 
 Unofficial. Not affiliated with Waseku.

@@ -2,7 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using Il2CppInterop.Runtime;
@@ -32,6 +34,7 @@ namespace DataCenterMcpBridge
             public readonly ManualResetEventSlim Done = new(false);
         }
 
+        static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
         static readonly ConcurrentQueue<Job> Jobs = new();
         static long lastPumpTicks; // Stopwatch ticks of the last frame that ran jobs; 0 = never
 
@@ -217,6 +220,49 @@ namespace DataCenterMcpBridge
 
         static string Cut(string text) => text.Length <= 200 ? text : text.Substring(0, 200) + "...";
 
+        const Il2CppSystem.Reflection.BindingFlags InstanceFields =
+            Il2CppSystem.Reflection.BindingFlags.Instance | Il2CppSystem.Reflection.BindingFlags.Public | Il2CppSystem.Reflection.BindingFlags.NonPublic;
+
+        // A field value as text. Calling ToString() on a boxed number or struct through the interop layer
+        // reads the wrong memory, so numbers are read from the box directly and structs field by field.
+        static string Describe(Il2CppSystem.Object value, int depth)
+        {
+            if (value == null) return "null";
+            var type = value.GetIl2CppType();
+            if (type.IsEnum || !type.IsValueType) return value.ToString() ?? "null";
+            if (type.IsPrimitive)
+            {
+                IntPtr data = IL2CPP.il2cpp_object_unbox(value.Pointer);
+                switch (type.FullName)
+                {
+                    case "System.Boolean": return Marshal.ReadByte(data) != 0 ? "true" : "false";
+                    case "System.Byte": return Marshal.ReadByte(data).ToString(Invariant);
+                    case "System.SByte": return ((sbyte)Marshal.ReadByte(data)).ToString(Invariant);
+                    case "System.Int16": return Marshal.ReadInt16(data).ToString(Invariant);
+                    case "System.UInt16": return ((ushort)Marshal.ReadInt16(data)).ToString(Invariant);
+                    case "System.Char": return ((char)Marshal.ReadInt16(data)).ToString();
+                    case "System.Int32": return Marshal.ReadInt32(data).ToString(Invariant);
+                    case "System.UInt32": return ((uint)Marshal.ReadInt32(data)).ToString(Invariant);
+                    case "System.Int64": return Marshal.ReadInt64(data).ToString(Invariant);
+                    case "System.UInt64": return ((ulong)Marshal.ReadInt64(data)).ToString(Invariant);
+                    case "System.Single": return BitConverter.Int32BitsToSingle(Marshal.ReadInt32(data)).ToString("R", Invariant);
+                    case "System.Double": return BitConverter.Int64BitsToDouble(Marshal.ReadInt64(data)).ToString("R", Invariant);
+                    default: return type.Name; // IntPtr and friends: not worth showing
+                }
+            }
+            if (depth >= 2) return type.Name;
+            var parts = new List<string>();
+            foreach (var field in type.GetFields(InstanceFields))
+            {
+                if (parts.Count >= 12) { parts.Add("..."); break; }
+                string text;
+                try { text = Describe(field.GetValue(value), depth + 1); }
+                catch { text = "?"; }
+                parts.Add(field.Name + "=" + text);
+            }
+            return type.Name + " {" + string.Join(", ", parts) + "}";
+        }
+
         // One object by its hierarchy path: transform, children, and each component's serialized-style fields as text.
         static object Inspect(Dictionary<string, string> query)
         {
@@ -229,22 +275,17 @@ namespace DataCenterMcpBridge
             var children = new List<string>();
             for (int i = 0; i < transform.childCount && i < 100; i++) children.Add(transform.GetChild(i).name);
 
-            var flags = Il2CppSystem.Reflection.BindingFlags.Instance | Il2CppSystem.Reflection.BindingFlags.Public | Il2CppSystem.Reflection.BindingFlags.NonPublic;
             var components = new List<object>();
             foreach (var component in go.GetComponents(Il2CppType.Of<Component>()))
             {
                 if (component == null) continue;
                 var type = component.GetIl2CppType();
                 var fields = new Dictionary<string, object>();
-                foreach (var field in type.GetFields(flags))
+                foreach (var field in type.GetFields(InstanceFields))
                 {
                     if (fields.Count >= 150) break;
                     string value;
-                    try
-                    {
-                        var boxed = field.GetValue(component);
-                        value = boxed == null ? "null" : Cut(boxed.ToString() ?? "null");
-                    }
+                    try { value = Cut(Describe(field.GetValue(component), 0)); }
                     catch (Exception e) { value = "<unreadable: " + e.GetType().Name + ">"; }
                     fields[field.Name] = new Dictionary<string, object> { ["type"] = field.FieldType.Name, ["value"] = value };
                 }
