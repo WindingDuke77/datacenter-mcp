@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "export": "node src/export.js"
   },
   "engines": {
     "node": ">=20"

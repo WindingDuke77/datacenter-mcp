@@ -17,6 +17,8 @@ export const ASSETS = {
   resources: `${DATA}/resources.assets`,
   globalgamemanagers: `${DATA}/globalgamemanagers.assets`,
   metadata: `${DATA}/il2cpp_data/Metadata/global-metadata.dat`,
+  // Written by MelonLoader on its first run and again after a game update.
+  gameAssembly: 'MelonLoader/Il2CppAssemblies/Assembly-CSharp.dll',
 }
 
 const vdfValue = (text, key) => text.match(new RegExp(`"${key}"\\s+"([^"]*)"`, 'i'))?.[1]
@@ -125,6 +127,13 @@ export function cached(file, tag, compute) {
   return value
 }
 
+const NATIVE_MODS = `${DATA}/StreamingAssets/Mods`
+
+// MelonLoader prints its version at the top of each run's log.
+function melonLoaderVersion(dir) {
+  try { return fs.readFileSync(path.join(dir, 'MelonLoader', 'Latest.log'), 'utf8').slice(0, 5000).match(/MelonLoader v(\S+)/)?.[1] ?? null } catch { return null }
+}
+
 export function gameInfo() {
   const game = findGame()
   const list = (dir) => { try { return fs.readdirSync(path.join(game.dir, dir), { withFileTypes: true }) } catch { return [] } }
@@ -136,7 +145,17 @@ export function gameInfo() {
     buildId: game.buildId,
     lastUpdated: game.lastUpdated,
     melonLoader: fs.existsSync(path.join(game.dir, 'MelonLoader')),
+    melonLoaderVersion: melonLoaderVersion(game.dir),
     mods: list('Mods').map((e) => (e.isDirectory() ? `${e.name}/` : e.name)),
+    // The game's own mod loader reads these folders, Steam Workshop items included (workshop_<id>).
+    nativeMods: list(NATIVE_MODS).filter((e) => e.isDirectory()).map((e) => {
+      let modName = null
+      try {
+        const config = JSON.parse(fs.readFileSync(path.join(game.dir, NATIVE_MODS, e.name, 'config.json'), 'utf8'))
+        if (typeof config.modName === 'string') modName = config.modName.slice(0, 100)
+      } catch { /* a mod that ships only a DLL has no config.json */ }
+      return { folder: e.name, modName, files: list(`${NATIVE_MODS}/${e.name}`).slice(0, 30).map((f) => f.name) }
+    }),
     dataFiles: [
       ...list(DATA).filter((e) => e.isFile()).map((e) => ({ file: `${DATA}/${e.name}`, bytes: size(`${DATA}/${e.name}`) })),
       { file: ASSETS.metadata, bytes: size(ASSETS.metadata) },
@@ -147,9 +166,10 @@ export function gameInfo() {
   }
 }
 
-export function melonLog(lines) {
+export function melonLog(lines, filter) {
   const file = path.join(findGame().dir, 'MelonLoader', 'Latest.log')
   if (!fs.existsSync(file)) throw new Error('No MelonLoader/Latest.log. MelonLoader is not installed or the game has not been run with it.')
   const all = fs.readFileSync(file, 'utf8').split(/\r?\n/)
-  return { file, modified: fs.statSync(file).mtime.toISOString(), totalLines: all.length, lines: all.slice(-lines) }
+  const kept = filter ? all.filter((line) => filter.test(line.slice(0, 2000))) : all
+  return { file, modified: fs.statSync(file).mtime.toISOString(), totalLines: all.length, matchedLines: kept.length, lines: kept.slice(-lines) }
 }

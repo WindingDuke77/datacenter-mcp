@@ -4,8 +4,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { gameInfo, melonLog } from './game.js'
-import { assetStrings, codeNames, customers, dcToolsExport, localization, search, shopItems } from './data.js'
-import { listSaves, saveSummary } from './saves.js'
+import { assetObjects, assetStrings, codeNames, codeStrings, compile, customers, dcToolsExport, gameDeclarations, hardwareTable, localization, search, shopCatalogue } from './data.js'
+import { listSaves, saveObjects, saveSummary } from './saves.js'
 import { live } from './live.js'
 
 const server = new McpServer({ name: 'datacenter', version: '0.1.0' })
@@ -24,11 +24,11 @@ function tool(name, description, inputSchema, run) {
 }
 
 tool('game_info',
-  'Where Data Center is installed, its Steam build id and last update, whether MelonLoader is present, installed mods, the data files with sizes, and the saves folder.',
+  'Where Data Center is installed, its Steam build id and last update, whether MelonLoader is present and its version as of the last run, the contents of the MelonLoader Mods folder, `nativeMods` (folders the game\'s own mod loader reads from Data Center_Data/StreamingAssets/Mods, Steam Workshop items included, with the mod name from config.json), the data files with sizes, and the saves folder.',
   {}, () => gameInfo())
 
 tool('search_text',
-  'Search the game\'s own text (UI labels, objectives, tutorials, service request wording) in one language. Pass `uid` for one exact entry in full, or `query` to search. Text keeps the game\'s rich-text tags and literal \\n sequences.',
+  'Search the game\'s own text (UI labels, objectives, tutorials, service request wording) in one language. Pass `uid` for one exact entry in full, or `query` to search. The search covers each entry\'s text and its translator comment (e.g. "Tutorial", "SR long desc subnet"); with `regex`, ^ and $ anchor at the start and end of either. Text keeps the game\'s rich-text tags and literal \\n sequences.',
   {
     query: z.string().min(1).max(200).optional().describe('Text to look for (plain substring unless `regex` is true)'),
     uid: z.number().int().optional().describe('Exact text id; returns the full entry'),
@@ -54,17 +54,51 @@ tool('search_text',
   })
 
 tool('shop_items',
-  'The in-game shop catalogue decoded from the game files: asset key, display name (null where the game stores none), price, XP needed to unlock, type id and item id. Type ids seen: 1-2 servers (3U/7U), 4 switch, 5 rack, 6 cable, 7 patch panel, 9 SFP modules, 11 router, 12 firewall, 13 waste can, 14 disk, 15 storage box, 16 HBA, 17 storage switch (observed, not official names). `unlockXp` is read as the unlock cost; the unit is assumed from the game\'s "Not enough XP" text.',
-  {}, () => shopItems())
+  'The in-game shop catalogue decoded from the game files (ShopItemSO): asset key, display name (null for servers and switches, whose names the game builds at run time), `guid` (the key of the item\'s unlock state in a save\'s shopItemUnlockStates), price, `unlockXp` (the game\'s xpToUnlock), type id with its name from the game\'s ObjectInHand enum (Server1U and Server2U are the 3U and 7U servers), item id (the prefab id saves refer to), `eolHours` (end of life as the shop shows it, null where an item has none; device prefabs carry a separate eolTime that differs for some items, and which one the game applies is not confirmed) and `customColor`.',
+  {}, () => shopCatalogue())
 
 tool('customers',
-  'The game\'s customers decoded from the game files: id (0-based), name, required IOPS per server type (System X, RISC, Mainframe, GPU) and reputation needed. Fields named unknown* are stored next to these but their meaning is not confirmed.',
+  'The game\'s customers decoded from the game files (CustomerItem): id (0-based), name, required IOPS per app, one app per server type (System X, RISC, Mainframe, GPU), reputation needed, `difficulty` (1-4), `downtimeFinePerHour` (coins charged per hour while an app is below its requirement) and `sla` (a percentage the game stores; what it does with it is not confirmed).',
   {}, () => customers())
 
 tool('search_code_names',
-  'Search identifier names from the game\'s IL2CPP metadata (classes, methods, fields, enum members), for finding what to hook or patch in a mod. Names only: no signatures or code.',
+  'Search the game\'s code for what to hook or patch in a mod. Scope "game" searches the game\'s own classes in the assembly MelonLoader generated (it needs MelonLoader to have run once, and reflects the build it last ran against): each result is a class, struct, enum, interface, field, constant, method or enum value named Owner.member, with its declaration: field types, constant values (read from the IL2CPP metadata), method return type and named, typed parameters, enum values, base class. The pattern is matched against that name, so "^Firewall\\." lists every member of Firewall and "\\.AddRule$" finds a method wherever it lives. Declarations only: no method bodies, visibility or attributes; compiler-generated members keep mangled names. Names are as the game declares them: in mod code the game\'s and System namespaces carry an Il2Cpp prefix and arrays are Il2CppInterop array types. Scope "all" searches bare identifier strings from the IL2CPP metadata instead, which also covers Unity and .NET but gives names only. With no scope, "game" is used when the assembly exists.',
+  {
+    pattern,
+    scope: z.enum(['game', 'all']).optional().describe('"game": the game\'s classes with declarations. "all": bare names, Unity and .NET included'),
+    limit,
+  },
+  ({ pattern, scope, limit }) => {
+    const found = scope === 'all' ? null : gameDeclarations()
+    if (found) return { scope: 'game', ...search(found, pattern, limit, (d) => d.name) }
+    if (scope === 'game') throw new Error('MelonLoader has not generated MelonLoader/Il2CppAssemblies/Assembly-CSharp.dll. Run the game once with MelonLoader installed, or pass scope "all".')
+    return { scope: 'all', ...search(codeNames(), pattern, limit) }
+  })
+
+tool('search_code_strings',
+  'Search the string literals compiled into the game and its libraries (IL2CPP metadata): log messages, file and folder names, format strings, keys. Useful for finding what a log line means, which files the game reads, or the exact text a method compares against. Strings only: not which method uses them.',
   { pattern, limit },
-  ({ pattern, limit }) => search(codeNames(), pattern, limit))
+  ({ pattern, limit }) => search(codeStrings(), pattern, limit))
+
+tool('hardware',
+  'The game\'s devices decoded from their prefabs: servers (type, size in U, IOPS, end of life, ports, whether an HBA card fits), switches including the router and firewall (ports by kind), patch panels, SFP modules (speed, modules per box), storage (disk capacities, storage box slots and SAN ports, HBA card, storage switch) and the rack. Each device carries the shop key that joins it to shop_items. Field names are the game\'s own where known; `inferred` lists the values that are derived (IOPS and Gbit/s figures) rather than read.',
+  {}, () => hardwareTable())
+
+tool('asset_objects',
+  'The script components (MonoBehaviours) in one Unity asset file: which game class sits on which GameObject, for finding prefabs and scene objects by what they do. With `script`, the matching components with their GameObject name, path id and size in bytes; without it, how many components of each script class the file holds. Stored field values are not decoded here: use hardware for devices, or live_inspect_object in the running game.',
+  {
+    asset: z.enum(['level0', 'level1', 'sharedassets0', 'sharedassets1', 'resources']).describe('Which asset file to read'),
+    script: pattern.optional().describe('Regular expression on the script class name, e.g. "^CustomerBase$" or "Firewall"'),
+    limit,
+  },
+  ({ asset, script, limit }) => {
+    const all = assetObjects(asset)
+    if (script) return { asset, ...search(all, script, limit, (c) => c.script) }
+    const counts = new Map()
+    for (const c of all) counts.set(c.script, (counts.get(c.script) ?? 0) + 1)
+    const scripts = [...counts].map(([name, count]) => ({ script: name, count })).sort((a, b) => b.count - a.count)
+    return { asset, components: all.length, total: scripts.length, returned: Math.min(scripts.length, limit), scripts: scripts.slice(0, limit) }
+  })
 
 tool('search_asset_strings',
   'Search readable strings inside one Unity asset file, for finding prefab, GameObject, ScriptableObject and UI text names. Each result carries how many times it occurs. The first search of a large file takes a few seconds while it is indexed.',
@@ -87,7 +121,7 @@ tool('list_saves', 'List save files in the game\'s saves folder, newest first, w
   })
 
 tool('save_summary',
-  'Summarise one save file without changing it: save name, save format version, coins, XP, reputation, wall price, shop unlock counts, and the member names and types of save classes (SaveData and PlayerData by default) as the game serialized them.',
+  'Summarise one save file without changing it: save name (null in autosaves, which keep it in the .meta that list_saves shows), save format version, coins, XP, reputation, wall price, shop unlock counts, `objectCounts` (how many objects of each game class the save holds, e.g. ServerSaveData, RouterSaveData, FirewallSaveData), and the member names and types of save classes (SaveData and PlayerData by default) as the game serialized them. A class is null when the save holds no object of it, so ask about a class using a save whose `objectCounts` lists it.',
   {
     file: z.string().min(1).max(200).describe('File name from list_saves, e.g. "AutoSave_2026-01-01_12-00-00.save"'),
     classes: z.array(z.string().regex(/^[A-Za-z_][\w.+`]{0,79}$/)).max(10).optional()
@@ -95,12 +129,25 @@ tool('save_summary',
   },
   ({ file, classes }) => saveSummary(file, classes))
 
-tool('melon_log', 'The last lines of MelonLoader/Latest.log, for debugging a mod after running the game.',
-  { lines: z.number().int().min(1).max(400).default(80).describe('How many lines from the end') },
-  ({ lines }) => melonLog(lines))
+tool('save_objects',
+  'The objects of one game class stored in a save, with their values, without changing the save: for example ServerSaveData (id, customer, IP, type, rack position, wear), SwitchSaveData, RouterSaveData, FirewallSaveData, CableSaveData, CustomerBaseSaveData (subnets and VLANs per app, timers), TechnicianSaveData, ModItemSaveData, SaveData (the root). Objects come in stored order; lists and dictionaries nested inside are included up to four levels deep (`depth` in the answer; fewer when the answer would pass about 150,000 characters), deeper ones are shown as a placeholder such as "[216 items]", so ask for the nested class by name or lower `limit`. Take class names from save_summary\'s `objectCounts`. Routers, firewalls and storage devices have not been seen in a real save, so their output is unchecked.',
+  {
+    file: z.string().min(1).max(200).describe('File name from list_saves'),
+    class: z.string().regex(/^[A-Za-z_][\w.+`]{0,79}$/).describe('Class name from save_summary objectCounts, e.g. "ServerSaveData"'),
+    limit: z.number().int().min(1).max(200).default(20).describe('Maximum objects to return (1-200)'),
+    offset: z.number().int().min(0).max(1_000_000).default(0).describe('How many objects to skip first'),
+  },
+  ({ file, class: className, limit, offset }) => saveObjects(file, className, limit, offset))
+
+tool('melon_log', 'The last lines of MelonLoader/Latest.log, for debugging a mod after running the game. Pass `pattern` to keep only matching lines, e.g. a mod\'s name or "error|exception|warning".',
+  {
+    lines: z.number().int().min(1).max(400).default(80).describe('How many lines from the end'),
+    pattern: pattern.optional(),
+  },
+  ({ lines, pattern }) => melonLog(lines, pattern && compile(pattern)))
 
 tool('export_dc_tools_data',
-  'Game data shaped for DC-Tools: customers in the layout of public/companies.json and prices in the layout of the rack calculator constants. Fields that cannot be read from the game files are null and listed in `notes`.',
+  'Everything the DC-Tools site takes from the game, in one object (also printed by `npm run export`): customers with their apps and customer base size, servers, switches, router and firewall, SFP modules, rack, patch panels, storage devices and rules, service request constants, the shop item behind each unlock GUID, and the wall UIDs. `notes` says which figures are inferred and what is not in the game files.',
   {}, () => dcToolsExport())
 
 // ── Live tools: need the game running with the bridge mod from bridge/ ──
