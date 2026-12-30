@@ -16,22 +16,33 @@ namespace DataCenterMcpBridge
         public HttpError(int status, string message) : base(message) { Status = status; }
     }
 
+    public sealed class BridgeRequest
+    {
+        public string Method;
+        public string Path;
+        public Dictionary<string, string> Query;
+        // The parsed JSON body of a POST; default (ValueKind.Undefined) for a GET.
+        public JsonElement Body;
+    }
+
     // The network side of the bridge, free of game types so it can be tested on its own.
-    // Loopback only, random port, GET only, and every request must carry the token.
+    // Loopback only, random port, GET to read and POST with a JSON body to act, and every request
+    // must carry the token. Which paths exist, and which of them may act, is the route's business.
     public sealed class BridgeServer
     {
         const int MaxHeadBytes = 8192;
+        const int MaxBodyBytes = 65536;
 
         readonly TcpListener listener;
         readonly byte[] token;
-        readonly Func<string, Dictionary<string, string>, object> route;
+        readonly Func<BridgeRequest, object> route;
         volatile bool running = true;
 
         public int Port { get; }
         public string Token => Encoding.ASCII.GetString(token);
 
-        // `route` gets the path and the decoded query and returns an object to send as JSON, or throws HttpError.
-        public BridgeServer(Func<string, Dictionary<string, string>, object> route)
+        // `route` gets the request and returns an object to send as JSON, or throws HttpError.
+        public BridgeServer(Func<BridgeRequest, object> route)
         {
             this.route = route;
             token = Encoding.ASCII.GetBytes(Convert.ToHexString(RandomNumberGenerator.GetBytes(24)));
@@ -71,7 +82,7 @@ namespace DataCenterMcpBridge
                     var stream = client.GetStream();
                     int status = 200;
                     object body;
-                    try { body = Handle(ReadHead(stream)); }
+                    try { body = Handle(stream); }
                     catch (HttpError e) { status = e.Status; body = new Dictionary<string, object> { ["error"] = e.Message }; }
                     catch (Exception e) { status = 500; body = new Dictionary<string, object> { ["error"] = e.GetType().Name + ": " + e.Message }; }
 
@@ -85,26 +96,55 @@ namespace DataCenterMcpBridge
             }
         }
 
-        static string ReadHead(NetworkStream stream)
+        static int Read(NetworkStream stream, byte[] buffer, int offset, int count)
+        {
+            try { return stream.Read(buffer, offset, count); }
+            catch (System.IO.IOException) { throw new HttpError(408, "Request did not arrive in time"); }
+        }
+
+        // Returns the header block; `rest` is whatever arrived after it (the start of a body).
+        static string ReadHead(NetworkStream stream, out byte[] rest)
         {
             var buffer = new byte[MaxHeadBytes];
             int length = 0;
             while (length < buffer.Length)
             {
-                int read;
-                try { read = stream.Read(buffer, length, buffer.Length - length); }
-                catch (System.IO.IOException) { throw new HttpError(408, "Request did not arrive in time"); }
+                int read = Read(stream, buffer, length, buffer.Length - length);
                 if (read <= 0) break;
                 length += read;
                 string text = Encoding.ASCII.GetString(buffer, 0, length);
                 int end = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                if (end >= 0) return text.Substring(0, end);
+                if (end < 0) continue;
+                rest = new byte[length - end - 4];
+                Array.Copy(buffer, end + 4, rest, 0, rest.Length);
+                return text.Substring(0, end);
             }
             throw new HttpError(400, "Bad request");
         }
 
-        object Handle(string head)
+        static JsonElement ReadBody(NetworkStream stream, Dictionary<string, string> headers, byte[] rest)
         {
+            headers.TryGetValue("Content-Type", out string type);
+            if (type == null || !type.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)) throw new HttpError(415, "POST needs Content-Type: application/json");
+            headers.TryGetValue("Content-Length", out string lengthText);
+            if (!int.TryParse(lengthText, out int length) || length < 0) throw new HttpError(411, "POST needs Content-Length");
+            if (length > MaxBodyBytes) throw new HttpError(413, "Body too large");
+            var body = new byte[length];
+            int have = Math.Min(rest.Length, length);
+            Array.Copy(rest, body, have);
+            while (have < length)
+            {
+                int read = Read(stream, body, have, length - have);
+                if (read <= 0) throw new HttpError(400, "Body shorter than Content-Length");
+                have += read;
+            }
+            try { using var document = JsonDocument.Parse(body); return document.RootElement.Clone(); }
+            catch (JsonException) { throw new HttpError(400, "Body is not JSON"); }
+        }
+
+        object Handle(NetworkStream stream)
+        {
+            string head = ReadHead(stream, out byte[] rest);
             string[] lines = head.Split("\r\n");
             string[] request = lines[0].Split(' ');
             if (request.Length < 2) throw new HttpError(400, "Bad request");
@@ -123,7 +163,9 @@ namespace DataCenterMcpBridge
             headers.TryGetValue("Authorization", out string auth);
             byte[] given = Encoding.ASCII.GetBytes(auth != null && auth.StartsWith("Bearer ", StringComparison.Ordinal) ? auth.Substring(7) : "");
             if (!CryptographicOperations.FixedTimeEquals(given, token)) throw new HttpError(401, "Missing or wrong token");
-            if (request[0] != "GET") throw new HttpError(405, "Only GET is supported");
+            if (request[0] != "GET" && request[0] != "POST") throw new HttpError(405, "Only GET and POST are supported");
+            // The body is read only after the token check, so a stranger cannot make the game parse anything.
+            JsonElement json = request[0] == "POST" ? ReadBody(stream, headers, rest) : default;
 
             string target = request[1];
             int q = target.IndexOf('?');
@@ -137,7 +179,7 @@ namespace DataCenterMcpBridge
                     query[key] = eq < 0 ? "" : Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
                 }
             }
-            return route(q < 0 ? target : target.Substring(0, q), query);
+            return route(new BridgeRequest { Method = request[0], Path = q < 0 ? target : target.Substring(0, q), Query = query, Body = json });
         }
     }
 }
