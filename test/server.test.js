@@ -243,7 +243,7 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
   const out = dcToolsExport()
   assert.deepEqual(out.customers[0], { id: 0, name: 'Bermuda Triangle Backup', reputation: 0, difficulty: 1, finePerHour: 50, basePorts: 4, baseFittedModules: 2, apps: { system: { iops: 40000 } } })
   assert.deepEqual([out.customers[9].basePorts, out.customers[33].basePorts, out.customers[9].baseFittedModules, out.customers.length], [20, 32, 0, 34])
-  assert.deepEqual(out.servers.system, { '3u': { key: 'Server_Yellow1', price: 400, unlockXp: 0, eolHours: 4, iops: 5000, sizeU: 3 }, '7u': { key: 'Server_Yellow2', price: 1600, unlockXp: 2200, eolHours: 4, iops: 12000, sizeU: 7 } })
+  assert.deepEqual(out.servers.system, { '3u': { key: 'Server_Yellow1', itemId: 0, price: 400, unlockXp: 0, eolHours: 4, iops: 5000, sizeU: 3 }, '7u': { key: 'Server_Yellow2', itemId: 1, price: 1600, unlockXp: 2200, eolHours: 4, iops: 12000, sizeU: 7 } })
   assert.deepEqual(Object.fromEntries(Object.entries(out.switches).map(([k, s]) => [k, [s.price, s.rj45, s.sfp, s.qsfp]])), {
     access: [250, 16, 0, 0], sfp4: [400, 0, 4, 0], aggregation: [3500, 0, 16, 4], core: [3800, 0, 0, 32], router: [12000, 0, 16, 4], firewall: [12000, 0, 16, 4],
   })
@@ -254,6 +254,7 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
     [16, 8, 32, 2, 16, ['system', 'risc']])
   assert.deepEqual([out.storage.minDisksForRaid, out.storage.dataReductionRatio, out.storage.gbitPerTB, out.storage.disks.at(-1).gb], [6, 2.5, 1, 7680])
   assert.deepEqual([out.serviceRequests.reward, out.serviceRequests.incomePenaltyPerOpen], [10000, 0.25])
+  assert.deepEqual(out.commandCentre, { reputation: 1000, levels: [{ level: 1, operators: 2, xp: 3000, costPerHour: 8000 }, { level: 2, operators: 5, xp: 5000, costPerHour: 12000 }, { level: 3, operators: 8, xp: 10000, costPerHour: 20000 }] })
   // Sign-up numbers seen in a save with all 34 customers: the 3rd got a subnet request, the 5th an internet request.
   assert.deepEqual(out.serviceRequests.subnetSignUps, [3, 7, 9, 11, 13, 15, 17])
   assert.deepEqual(out.serviceRequests.internetSignUps, [5, 10, 12, 16])
