@@ -308,6 +308,14 @@ export function dcToolsExport() {
       minDisksForRaid: constant['StorageBox.MinDisksForRaid'], parityDisks: 2,
       dataReductionRatio: constant['StorageBox.DataReductionRatio'], gbitPerTB: constant['SanNetwork.GbitPerTB'],
     },
+    // The command centre's levels are spelled out in the game's own help text (uid 292): operators, XP once, coins an hour.
+    commandCentre: (() => {
+      const help = (localization().English?.find((row) => row.uid === 292)?.text ?? '').replaceAll('\\n', '\n')
+      const levels = [...help.matchAll(/Level ?(\d)\s+(\d+) operators\s+One time cost: (\d+) XP\s+Cost: (\d+) \/h/g)].map((m) => ({ level: Number(m[1]), operators: Number(m[2]), xp: Number(m[3]), costPerHour: Number(m[4]) }))
+      const reputation = Number(help.match(/Requirement of (\d+) reputation/)?.[1])
+      if (!levels.length || !reputation) throw new Error('The command centre help text (uid 292) no longer reads as expected')
+      return { reputation, levels }
+    })(),
     serviceRequests: {
       reward: constant['ServiceRequests.SRMoneyReward'], incomePenaltyPerOpen: constant['ServiceRequests.IncomePenaltyPerOpenSR'],
       networkFirstCustomer: constant['ServiceRequests.AllNetworkSRsFirstCustomer'], storageFirstCustomer: constant['ServiceRequests.StorageSRFirstCustomer'],
