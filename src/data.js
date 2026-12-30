@@ -247,7 +247,7 @@ export function dcToolsExport() {
   const item = (shopKey, extra = {}) => {
     const s = shop.get(shopKey)
     if (!s) throw new Error(`No shop item ${shopKey}. The game's data layout has probably changed.`)
-    return { key: bare(shopKey), price: s.price, unlockXp: s.unlockXp, ...(s.eolHours ? { eolHours: s.eolHours } : {}), ...extra }
+    return { key: bare(shopKey), itemId: s.itemId, price: s.price, unlockXp: s.unlockXp, ...(s.eolHours ? { eolHours: s.eolHours } : {}), ...extra }
   }
   const count = (device, kind) => device.ports.filter((p) => p.kind === kind).reduce((n, p) => n + p.count, 0)
   const network = (device, name) => {
@@ -272,7 +272,8 @@ export function dcToolsExport() {
       'building.floors are in wall index order: wallUids lists the ground floor walls first, then the second floor walls, then the one DMZ wall. floorPatchPanels.linksEach is half the ports of a built-in panel, which has one row of ports on each floor.',
       'building.dmz.price is not stored in the game files: 50,000 was read from the running game (MainGameManager.wallPriceInternet) and matches in-game text 299. building.wallPriceGrowth is not stored either: buying thirteen walls in the running game raised the price by exactly 2% each time, on both floors, from one shared counter. building.designerRoom.xpToUnlock is the code constant ComputerShop.designerRoomXpToUnlock.',
       'Confirmed in the running game: unlocking the Designer Room spends the XP, items ordered inside the Designer Room cost nothing, and the Internet device has IP 0.0.0.0 and no speed limit. The second floor is not gated: a ramp behind the east wall is open from the start, and only ordinary walls stand between it and the floor.',
-      'building.designerRoom.configurationPriceFactor: a saved rack configuration costs this many times the shop price of the devices in it, and the rack itself is not charged. Measured in the running game on two configurations (a 400 server and a 250 switch: 780; with a second 400 server: 1,260). SFP modules and cables in a configuration were not measured.',
+      'building.designerRoom.configurationPriceFactor: a saved rack configuration costs this many times the shop price of its servers, switches and disks. The rack, a storage box, an HBA card, SFP modules and cables were not charged. Measured in the running game on three configurations: a 400 server and a 250 switch gave 780; a second 400 server made it 1,260; two 400 servers, a 250 and a 400 switch, a 15,000 storage box with two 400 disks, an HBA card, two SFP modules and a cable gave 2,700. Routers, firewalls, patch panels and storage switches were not measured.',
+      'itemId on a shop item is the prefab number the game stores for it, for example as prefabID in a rack configuration (SaveData.rackTemplates), where kind is 0 server, 1 switch, 2 patch panel, 3 router, 4 firewall, 5 storage box, 6 storage switch and positionIndex counts rack positions from the top.',
       'serviceRequests: a customer\'s requests depend on the order it was signed, not on which customer it is. subnetSignUps and internetSignUps list the sign-up numbers (first customer signed = 1) that get that request; from networkFirstCustomer on every customer gets both. Storage requests start at storageFirstCustomer, only for System X and RISC apps, each for the larger of storageMinTB and storageTBPerAppValue x (app IOPS / 10,000) TB; a save shows that not every such app gets one, and the condition is not known. Checked against a save with all 34 customers.',
     ],
     iopsPerGbit: Math.round((anyServer.iops / anyServer.maxProcessingSpeed) / (anyModule.speedGbps / anyModule.speed)),

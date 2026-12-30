@@ -243,7 +243,7 @@ test('DC-Tools export joins customers, shop, devices and constants', needsGame, 
   const out = dcToolsExport()
   assert.deepEqual(out.customers[0], { id: 0, name: 'Bermuda Triangle Backup', reputation: 0, difficulty: 1, finePerHour: 50, basePorts: 4, baseFittedModules: 2, apps: { system: { iops: 40000 } } })
   assert.deepEqual([out.customers[9].basePorts, out.customers[33].basePorts, out.customers[9].baseFittedModules, out.customers.length], [20, 32, 0, 34])
-  assert.deepEqual(out.servers.system, { '3u': { key: 'Server_Yellow1', price: 400, unlockXp: 0, eolHours: 4, iops: 5000, sizeU: 3 }, '7u': { key: 'Server_Yellow2', price: 1600, unlockXp: 2200, eolHours: 4, iops: 12000, sizeU: 7 } })
+  assert.deepEqual(out.servers.system, { '3u': { key: 'Server_Yellow1', itemId: 0, price: 400, unlockXp: 0, eolHours: 4, iops: 5000, sizeU: 3 }, '7u': { key: 'Server_Yellow2', itemId: 1, price: 1600, unlockXp: 2200, eolHours: 4, iops: 12000, sizeU: 7 } })
   assert.deepEqual(Object.fromEntries(Object.entries(out.switches).map(([k, s]) => [k, [s.price, s.rj45, s.sfp, s.qsfp]])), {
     access: [250, 16, 0, 0], sfp4: [400, 0, 4, 0], aggregation: [3500, 0, 16, 4], core: [3800, 0, 0, 32], router: [12000, 0, 16, 4], firewall: [12000, 0, 16, 4],
   })
